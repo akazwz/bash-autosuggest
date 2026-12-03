@@ -393,6 +393,40 @@ def test_syntax_highlighting(so_path: str) -> None:
         cleanup(pid, fd, hist_path)
 
 
+def test_sigwinch_resize_clears_prompt(so_path: str) -> None:
+    history = ["echo hello_resize"]
+    pid, fd, hist_path = spawn_bash(so_path, history, cols=80)
+    try:
+        # Trigger SIGWINCH while idle at prompt; Readline redraw must emit CR + erase
+        # before printing the prompt so it never duplicates on the same line.
+        set_winsize(fd, 24, 100)
+        out, _ = read_until_idle(fd, idle=0.25)
+        assert b"\r\x1b[J" in out, f"Resize 80->100 missed CR+erase before redraw: {out!r}"
+
+        # Shrink below prompt width then widen again.
+        set_winsize(fd, 24, 30)
+        out_narrow, _ = read_until_idle(fd, idle=0.25)
+        assert b"\r" in out_narrow and b"\x1b[J" in out_narrow, (
+            f"Resize 100->30 missed CR+erase: {out_narrow!r}"
+        )
+
+        set_winsize(fd, 24, 90)
+        out_wide, _ = read_until_idle(fd, idle=0.25)
+        assert b"\r\x1b[J" in out_wide, f"Resize 30->90 missed CR+erase: {out_wide!r}"
+
+        # Also verify resize while typing mid-line keeps suggestion & highlight clean.
+        os.write(fd, b"echo h")
+        read_until_idle(fd, idle=0.15)
+        set_winsize(fd, 24, 70)
+        out_typing, _ = read_until_idle(fd, idle=0.25)
+        assert b"\r" in out_typing and b"\x1b[J" in out_typing, (
+            f"Resize while typing missed CR+erase: {out_typing!r}"
+        )
+        print("[PASS] SIGWINCH resize clears prompt cleanly without duplication")
+    finally:
+        cleanup(pid, fd, hist_path)
+
+
 def test_10k_history_stress(so_path: str) -> None:
     history = ["agy target-at-very-beginning"] + [f"cmd_{i} --arg={i}" for i in range(10_000)]
     pid, fd, hist_path = spawn_bash(so_path, history, cols=80)
@@ -418,6 +452,7 @@ def main() -> int:
     test_vi_mode_and_style(so_path)
     test_dumb_term(so_path)
     test_syntax_highlighting(so_path)
+    test_sigwinch_resize_clears_prompt(so_path)
     test_10k_history_stress(so_path)
     print("All PTY E2E tests passed!")
     return 0

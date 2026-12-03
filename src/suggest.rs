@@ -143,6 +143,106 @@ pub fn char_display_width(ch: char) -> usize {
     1
 }
 
+/// Compute how many terminal rows below the start of `prompt_bytes` the cursor sits
+/// after reflowing the prompt and `line_prefix` to `screen_cols`.
+///
+/// Accounts for VT100 pending-wrap semantics (exact `col == screen_cols` stays on the
+/// current row until another printable character arrives), multi-line `\n` prompts,
+/// Readline `\x01`..`\x02` markers, raw ANSI escapes, and CJK/Emoji display widths.
+pub fn cursor_rows_from_prompt_start(
+    prompt_bytes: &[u8],
+    line_prefix: &str,
+    screen_cols: usize,
+) -> usize {
+    if screen_cols == 0 {
+        return 0;
+    }
+
+    let mut row = 0usize;
+    let mut col = 0usize;
+    let mut i = 0usize;
+    let mut ignoring = false;
+
+    while i < prompt_bytes.len() {
+        match prompt_bytes[i] {
+            0x01 => {
+                ignoring = true;
+                i += 1;
+            }
+            0x02 => {
+                ignoring = false;
+                i += 1;
+            }
+            _ if ignoring => {
+                i += 1;
+            }
+            0x1b => {
+                i = skip_ansi_escape(prompt_bytes, i);
+            }
+            b'\n' => {
+                row += 1;
+                col = 0;
+                i += 1;
+            }
+            b'\r' => {
+                col = 0;
+                i += 1;
+            }
+            b'\t' => {
+                let step = 8 - (col % 8);
+                advance_row_col(&mut row, &mut col, step, screen_cols);
+                i += 1;
+            }
+            _ => {
+                let start = i;
+                while i < prompt_bytes.len()
+                    && !matches!(prompt_bytes[i], 0x01 | 0x02 | 0x1b | b'\n' | b'\r' | b'\t')
+                {
+                    i += 1;
+                }
+                for chunk in prompt_bytes[start..i].utf8_chunks() {
+                    for ch in chunk.valid().chars() {
+                        advance_row_col(&mut row, &mut col, char_display_width(ch), screen_cols);
+                    }
+                    if !chunk.invalid().is_empty() {
+                        advance_row_col(&mut row, &mut col, 1, screen_cols);
+                    }
+                }
+            }
+        }
+    }
+
+    for ch in line_prefix.chars() {
+        match ch {
+            '\n' => {
+                row += 1;
+                col = 0;
+            }
+            '\r' => col = 0,
+            '\t' => {
+                let step = 8 - (col % 8);
+                advance_row_col(&mut row, &mut col, step, screen_cols);
+            }
+            c if c.is_control() => advance_row_col(&mut row, &mut col, 2, screen_cols),
+            c => advance_row_col(&mut row, &mut col, char_display_width(c), screen_cols),
+        }
+    }
+
+    row
+}
+
+fn advance_row_col(row: &mut usize, col: &mut usize, width: usize, screen_cols: usize) {
+    if width == 0 {
+        return;
+    }
+    if *col >= screen_cols || *col + width > screen_cols {
+        *row += 1;
+        *col = width.min(screen_cols);
+    } else {
+        *col += width;
+    }
+}
+
 /// Compute the display column (`0..screen_cols`) at the end of the final line of `prompt_bytes`.
 pub fn measure_prompt_last_line_col(prompt_bytes: &[u8], screen_cols: usize) -> usize {
     if screen_cols == 0 {
@@ -405,5 +505,26 @@ mod tests {
 
         // Exact right margin (col == screen_cols) leaves 0 columns to avoid deferred-wrap glitches
         assert_eq!(remaining_line_columns(b"$ ", "12345678", 10), 0);
+    }
+
+    #[test]
+    fn computes_cursor_rows_from_prompt_start_for_sigwinch_clear() {
+        // Unwrapped single-line prompt
+        assert_eq!(cursor_rows_from_prompt_start(b"user@host:~/dir $ ", "", 80), 0);
+
+        // Exact width stays on row 0 (VT100 pending wrap)
+        assert_eq!(cursor_rows_from_prompt_start(b"0123456789", "", 10), 0);
+
+        // 1 character past width wraps to row 1
+        assert_eq!(cursor_rows_from_prompt_start(b"0123456789a", "", 10), 1);
+
+        // Wrapped 38-col colored prompt at 30 cols -> row 1; unwrapped at 90 cols -> row 0
+        let colored = b"\x01\x1b]0;title\x07\x02\x01\x1b[01;34m\x02~/dev/personal/terminal/bubo\x01\x1b[00m\x02 (main) $ ";
+        assert_eq!(cursor_rows_from_prompt_start(colored, "", 30), 1);
+        assert_eq!(cursor_rows_from_prompt_start(colored, "", 90), 0);
+
+        // Multi-line prompt with hard newline
+        let multi = b"user@host ~/dir\n$ ";
+        assert_eq!(cursor_rows_from_prompt_start(multi, "echo hi", 80), 1);
     }
 }

@@ -23,8 +23,8 @@ use crate::highlight::{
     emit_move_to_line_start, highlight_line, parse_bool_env, render_highlighted_into,
 };
 use crate::suggest::{
-    find_suggestion_bytes, is_supported_term, next_word_prefix, remaining_line_columns,
-    sanitize_sgr_style, truncate_to_columns,
+    cursor_rows_from_prompt_start, find_suggestion_bytes, is_supported_term, next_word_prefix,
+    remaining_line_columns, sanitize_sgr_style, truncate_to_columns,
 };
 
 const DEFAULT_SGR_STYLE: &str = "38;5;242";
@@ -220,6 +220,7 @@ struct HookState {
     enabled: bool,
     highlight_enabled: bool,
     ghost_drawn: bool,
+    last_screen_size: Option<(c_int, c_int)>,
     suggestion: String,
     out_buf: Vec<u8>,
     spans: Vec<Span>,
@@ -240,6 +241,7 @@ impl HookState {
             enabled: false,
             highlight_enabled: true,
             ghost_drawn: false,
+            last_screen_size: None,
             suggestion: String::new(),
             out_buf: Vec::new(),
             spans: Vec::new(),
@@ -446,6 +448,56 @@ unsafe extern "C" fn custom_redisplay() {
     unsafe {
         clear_ghost_if_drawn();
 
+        // GNU Readline's `rl_resize_terminal()` only runs `_rl_redisplay_after_sigwinch()`
+        // (which emits `\r` + line clear) when `rl_redisplay_function == rl_redisplay`.
+        // Because we hook `rl_redisplay_function`, Readline jumps straight to
+        // `rl_forced_update_display()` on SIGWINCH without moving the cursor back to
+        // column 0 / prompt start. Detect screen size changes here and clear cleanly
+        // before calling the original `rl_redisplay`.
+        let mut rows: c_int = 0;
+        let mut cols: c_int = 0;
+        rl_get_screen_size(&mut rows, &mut cols);
+
+        let resized = STATE.with(|cell| {
+            let Ok(mut st) = cell.try_borrow_mut() else {
+                return false;
+            };
+            if rl_done != 0 {
+                st.last_screen_size = None;
+                return false;
+            }
+            let prev = st.last_screen_size.replace((rows, cols));
+            matches!(prev, Some(p) if p != (rows, cols)) && cols > 0
+        });
+
+        if resized {
+            let point = rl_point.max(0) as usize;
+            let up_rows = with_display_prompt_bytes(|prompt_bytes| {
+                with_current_line(|line| {
+                    let prefix_end = point.min(line.len());
+                    let prefix = if line.is_char_boundary(prefix_end) {
+                        &line[..prefix_end]
+                    } else {
+                        line
+                    };
+                    cursor_rows_from_prompt_start(prompt_bytes, prefix, cols as usize)
+                })
+                .unwrap_or_else(|| cursor_rows_from_prompt_start(prompt_bytes, "", cols as usize))
+            });
+            STATE.with(|cell| {
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.out_buf.clear();
+                    st.out_buf.push(b'\r');
+                    if up_rows > 0 {
+                        use std::io::Write as _;
+                        let _ = write!(st.out_buf, "\x1b[{up_rows}A");
+                    }
+                    st.out_buf.extend_from_slice(b"\x1b[J");
+                    write_rl_out(&st.out_buf);
+                }
+            });
+        }
+
         let orig = STATE.with(|cell| cell.try_borrow().ok().and_then(|st| st.orig_redisplay));
         if let Some(f) = orig {
             f();
@@ -458,6 +510,9 @@ unsafe extern "C" fn custom_redisplay() {
                 if let Ok(mut st) = cell.try_borrow_mut() {
                     st.suggestion.clear();
                     st.ghost_drawn = false;
+                    if rl_done != 0 {
+                        st.last_screen_size = None;
+                    }
                 }
             });
             return;
@@ -465,10 +520,6 @@ unsafe extern "C" fn custom_redisplay() {
 
         let can_suggest = should_suggest();
         let point = rl_point.max(0) as usize;
-
-        let mut rows: c_int = 0;
-        let mut cols: c_int = 0;
-        rl_get_screen_size(&mut rows, &mut cols);
         let screen_cols = cols.max(0) as usize;
 
         let handled = with_current_line(|line| {
@@ -587,11 +638,17 @@ unsafe extern "C" fn custom_redisplay() {
 
 /// Reset per-prompt state cleanly at the start of every new Readline input cycle.
 unsafe extern "C" fn custom_pre_input_hook() -> c_int {
+    let mut rows: c_int = 0;
+    let mut cols: c_int = 0;
+    // SAFETY: Querying Readline screen size on Bash's main thread.
+    unsafe { rl_get_screen_size(&mut rows, &mut cols) };
+
     let orig = STATE.with(|cell| {
         let Ok(mut st) = cell.try_borrow_mut() else {
             return None;
         };
         st.ghost_drawn = false;
+        st.last_screen_size = if cols > 0 { Some((rows, cols)) } else { None };
         st.suggestion.clear();
         if st.highlight_enabled {
             let cache = st.path_cache.get_or_insert_with(PathExecCache::new);
@@ -993,6 +1050,7 @@ pub fn disable() {
 
         st.suggestion.clear();
         st.ghost_drawn = false;
+        st.last_screen_size = None;
         st.enabled = false;
     });
 }
