@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""Live PTY end-to-end tests for bash_autosuggest.so inside real /bin/bash."""
+"""Live PTY end-to-end tests for the bash_autosuggest loadable builtin inside a real Bash 5.x."""
 
+import argparse
 import fcntl
 import os
 import pty
 import select
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import termios
 import time
+
+# Bash interpreter under test; resolved in main() from --bash or the first `bash` in PATH.
+BASH = "bash"
 
 
 def set_winsize(fd: int, rows: int, cols: int) -> None:
@@ -37,8 +43,17 @@ def read_until_idle(fd: int, idle: float = 0.25, max_wait: float = 4.0) -> tuple
 
 
 def spawn_bash(
-    so_path: str, hist_lines: list[str], cols: int = 80, term: str = "xterm-256color"
+    so_path: str,
+    hist_lines: list[str],
+    cols: int = 80,
+    term: str = "xterm-256color",
+    rcfile: str | None = None,
 ) -> tuple[int, int, str]:
+    """Start an interactive Bash on a PTY and load the builtin.
+
+    By default the builtin is loaded from the first prompt; with `rcfile` it is loaded from that
+    startup file instead, i.e. before Readline initializes the terminal (the real ~/.bashrc path).
+    """
     hist_fd, hist_path = tempfile.mkstemp(prefix="bash_autosuggest_hist_")
     with os.fdopen(hist_fd, "w", encoding="utf-8") as f:
         for line in hist_lines:
@@ -51,12 +66,17 @@ def spawn_bash(
         os.environ["HISTSIZE"] = "20000"
         os.environ["HISTFILESIZE"] = "20000"
         os.environ["PS1"] = "$ "
-        os.execvp("bash", ["bash", "--norc", "--noprofile", "-i"])
+        if rcfile:
+            os.execv(BASH, [BASH, "--noprofile", "--rcfile", rcfile, "-i"])
+        os.execv(BASH, [BASH, "--norc", "--noprofile", "-i"])
 
     set_winsize(fd, 24, cols)
     read_until_idle(fd, idle=0.3)
 
-    setup = f"history -c; history -r {hist_path}; enable -f {so_path} bash_autosuggest && bash_autosuggest\n"
+    setup = f"history -c; history -r {hist_path}"
+    if not rcfile:
+        setup += f"; enable -f {so_path} bash_autosuggest && bash_autosuggest"
+    setup += "\n"
     os.write(fd, setup.encode())
     out, _ = read_until_idle(fd, idle=0.35)
     assert b"error" not in out.lower(), f"Failed to load builtin: {out!r}"
@@ -73,12 +93,14 @@ def cleanup(pid: int, fd: int, hist_path: str) -> None:
         os.kill(pid, 9)
     except OSError:
         pass
+    # Close the PTY master before reaping: on macOS a dying process blocks in tty close
+    # until its pending output is drained, so waiting first would hang forever.
     try:
-        os.waitpid(pid, 0)
+        os.close(fd)
     except OSError:
         pass
     try:
-        os.close(fd)
+        os.waitpid(pid, 0)
     except OSError:
         pass
     try:
@@ -346,6 +368,24 @@ def test_syntax_highlighting(so_path: str) -> None:
         assert b"\x1b[32mmy_test_fn\x1b[0m" in out, f"Function not green: {out!r}"
         print("[PASS] Syntax highlighting: live Bash aliases & shell functions")
 
+        # PATH exported inside the running session (as ~/.bashrc does) must be honoured:
+        # Bash keeps exported variables in its own tables, not the process environment.
+        os.write(fd, b"\x05\x15")
+        read_until_idle(fd, idle=0.15)
+        with tempfile.TemporaryDirectory(prefix="bash_autosuggest_path_") as bin_dir:
+            exe = os.path.join(bin_dir, "runtime_path_cmd")
+            with open(exe, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(exe, 0o755)
+            os.write(fd, f'export PATH="{bin_dir}:$PATH"\n'.encode())
+            read_until_idle(fd, idle=0.2)
+            os.write(fd, b"runtime_path_cmd")
+            out, _ = read_until_idle(fd, idle=0.15)
+            assert b"\x1b[32mruntime_path_cmd\x1b[0m" in out, (
+                f"Command from runtime-exported PATH not green: {out!r}"
+            )
+        print("[PASS] Syntax highlighting: honours PATH exported inside the session")
+
         # Clear line.
         os.write(fd, b"\x05\x15")
         read_until_idle(fd, idle=0.15)
@@ -427,6 +467,48 @@ def test_sigwinch_resize_clears_prompt(so_path: str) -> None:
         cleanup(pid, fd, hist_path)
 
 
+def assert_terminal_capabilities(fd: int, context: str) -> None:
+    os.write(fd, b"\x05\x15bind -v | grep -E 'enable-bracketed-paste '\n")
+    out, _ = read_until_idle(fd, idle=0.2)
+    assert b"enable-bracketed-paste on" in out, (
+        f"{context}: Readline fell back to a dumb terminal (bracketed paste off): {out!r}"
+    )
+
+    # Ghost text still renders.
+    os.write(fd, b"git s")
+    out, _ = read_until_idle(fd, idle=0.15)
+    assert b"\x1b[38;5;242mtatus --short\x1b[0m" in out, f"{context}: missing ghost text: {out!r}"
+
+    # A line longer than the terminal must wrap, not switch to horizontal scrolling ('<' marker).
+    os.write(fd, b"\x05\x15")
+    read_until_idle(fd, idle=0.15)
+    set_winsize(fd, 24, 20)
+    read_until_idle(fd, idle=0.2)
+    os.write(fd, b"echo " + b"x" * 40)
+    out, _ = read_until_idle(fd, idle=0.2)
+    assert b"<" not in out, f"{context}: long line used horizontal scrolling: {out!r}"
+    os.write(fd, b"\x05\x15")
+    set_winsize(fd, 24, 80)
+    read_until_idle(fd, idle=0.2)
+
+
+def test_loaded_from_bashrc_keeps_terminal_capabilities(so_path: str) -> None:
+    rc_fd, rc_path = tempfile.mkstemp(prefix="bash_autosuggest_rc_")
+    with os.fdopen(rc_fd, "w", encoding="utf-8") as f:
+        f.write(f"enable -f {so_path} bash_autosuggest && bash_autosuggest\n")
+    pid, fd, hist_path = spawn_bash(so_path, ["git status --short"], cols=80, rcfile=rc_path)
+    try:
+        assert_terminal_capabilities(fd, "loaded from rcfile")
+        # Reassigning TERM makes Bash re-run Readline's terminal initialization.
+        os.write(fd, b"export TERM=xterm-256color\n")
+        read_until_idle(fd, idle=0.2)
+        assert_terminal_capabilities(fd, "after TERM reassignment")
+        print("[PASS] Loading from ~/.bashrc keeps full terminal capabilities (incl. TERM change)")
+    finally:
+        cleanup(pid, fd, hist_path)
+        os.unlink(rc_path)
+
+
 def test_10k_history_stress(so_path: str) -> None:
     history = ["agy target-at-very-beginning"] + [f"cmd_{i} --arg={i}" for i in range(10_000)]
     pid, fd, hist_path = spawn_bash(so_path, history, cols=80)
@@ -442,17 +524,39 @@ def test_10k_history_stress(so_path: str) -> None:
         cleanup(pid, fd, hist_path)
 
 
-def main() -> int:
-    if len(sys.argv) != 2:
-        print(f"Usage: {sys.argv[0]} <path/to/libbash_autosuggest.so>", file=sys.stderr)
-        return 2
+def resolve_bash(requested: str | None) -> str:
+    path = requested or shutil.which("bash")
+    if not path or not os.access(path, os.X_OK):
+        sys.exit(f"bash not found: {requested or 'bash in PATH'}")
+    path = os.path.abspath(path)
+    version = subprocess.run(
+        [path, "--norc", "--noprofile", "-c", 'echo "${BASH_VERSINFO[0]} $BASH_VERSION"'],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    if int(version[0]) < 5:
+        hint = " (install a modern Bash: brew install bash)" if sys.platform == "darwin" else ""
+        sys.exit(f"{path} is Bash {version[1]}; bash-autosuggest requires Bash 5.x{hint}")
+    print(f"Testing against {path} (Bash {version[1]})")
+    return path
 
-    so_path = os.path.abspath(sys.argv[1])
+
+def main() -> int:
+    global BASH
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("library", help="path to the built bash_autosuggest shared library")
+    parser.add_argument("--bash", help="Bash 5.x interpreter to test (default: first bash in PATH)")
+    args = parser.parse_args()
+
+    BASH = resolve_bash(args.bash)
+    so_path = os.path.abspath(args.library)
     test_core_interactions(so_path)
     test_vi_mode_and_style(so_path)
     test_dumb_term(so_path)
     test_syntax_highlighting(so_path)
     test_sigwinch_resize_clears_prompt(so_path)
+    test_loaded_from_bashrc_keeps_terminal_capabilities(so_path)
     test_10k_history_stress(so_path)
     print("All PTY E2E tests passed!")
     return 0

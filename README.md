@@ -4,9 +4,10 @@
 [![Release](https://img.shields.io/github/v/release/akazwz/bash-autosuggest?display_name=tag)](https://github.com/akazwz/bash-autosuggest/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Linux-x86__64%20%7C%20aarch64-informational)](#installation)
+[![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon-informational)](#macos)
 [![Zero Dependencies](https://img.shields.io/badge/Rust%20crates-0%20dependencies-brightgreen)](Cargo.toml)
 
-**Zero-lag, Fish/Zsh-style inline history autosuggestions & real-time syntax highlighting for native Bash** — implemented in Rust as a tiny, zero-dependency Bash loadable builtin (`.so`) that hooks GNU Readline directly.
+**Zero-lag, Fish/Zsh-style inline history autosuggestions & real-time syntax highlighting for native Bash** — implemented in Rust as a tiny, zero-dependency Bash loadable builtin that hooks GNU Readline directly. Runs on Linux and macOS (Apple Silicon).
 
 <p align="center">
   <img src="assets/demo.svg" alt="bash-autosuggest terminal demo" width="780" />
@@ -15,13 +16,13 @@
 - **Sub-millisecond latency**: zero heap allocations on the per-keystroke hot path, byte-prefix history scanning (~0.13 ms over 10,000 entries), and a lazy `$PATH` + in-process Bash builtin/alias/function resolver with zero forks (< 0.6 ms startup overhead).
 - **Real-time syntax highlighting**: highlights valid/invalid commands (green/red), precommands (`sudo`/`env`/`command`/`exec`/etc.), Bash keywords, pipes & redirections, quoted strings, `$VAR` expansions, `--flags`, existing file paths (underlined), and `# comments` — all in a single flicker-free terminal write.
 - **100% native Bash**: no PTY wrapper, no 256-byte `bind -x` hijacking, no shell switching. Native `Tab` completion, `bash-completion`, `Ctrl+R`, Vi/Emacs modes, bracketed-paste active regions, UTF-8/CJK prompts & input, `tmux`, scripts, and CLI agents (`claude`, `codex`, `agy`, etc.) work untouched.
-- **Tiny & dependency-free**: ~390 KB stripped `.so`, **0 external Rust crates**, builds offline in < 1 s.
+- **Tiny & dependency-free**: ~390 KB stripped shared library, **0 external Rust crates**, builds offline in < 1 s.
 
 ---
 
 ## Quick Start
 
-Install the latest prebuilt `.so` (`x86_64` / `aarch64`, verifies `SHA256SUMS`, no Rust required) and enable it in `~/.bashrc`:
+Install the latest prebuilt library (Linux `x86_64` / `aarch64`, macOS Apple Silicon; verifies `SHA256SUMS`, no Rust required) and enable it in `~/.bashrc`. On macOS, install a modern Bash first (see [macOS](#macos)).
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/akazwz/bash-autosuggest/main/install.sh | sh -s -- --update-bashrc
@@ -90,7 +91,8 @@ Zsh / Fish      : great UX, but not POSIX/Bash compatible for scripts & Bash-ori
 ```text
 Keyboard -> /bin/bash (native GNU Readline handles editing, Tab, Ctrl+R, UTF-8)
                 |
-                +-- rl_redisplay_function hook (single flicker-free write)
+                +-- rl_redisplay_function hook (single flicker-free write; installed only while
+                |     Readline owns the terminal, so terminfo setup is never degraded)
                 |     -> single-pass Bash tokenizer + in-process builtin/alias/function & lazy $PATH cache
                 |     -> reads Bash's live in-memory history_list() (byte-prefix match, 0 allocations)
                 |     -> repaints syntax-highlighted input + grey ghost suffix after cursor
@@ -115,9 +117,9 @@ Keyboard -> /bin/bash (native GNU Readline handles editing, Tab, Ctrl+R, UTF-8)
 
 ## Installation
 
-### 1. One-line install / update / uninstall (Linux `x86_64` / `aarch64`)
+### 1. One-line install / update / uninstall (Linux `x86_64` / `aarch64`, macOS Apple Silicon)
 
-Downloads the latest prebuilt `.so` from GitHub Releases, verifies `SHA256SUMS`, and installs atomically to `~/.local/lib/bash_autosuggest.so`:
+Downloads the latest prebuilt library from GitHub Releases, verifies `SHA256SUMS`, and installs atomically to `~/.local/lib/bash_autosuggest.so`. With `--update-bashrc` it also makes Bash login shells load `~/.bashrc` when they don't already (login shells read `~/.bash_profile` or `~/.profile` instead):
 
 ```bash
 # Install (prints the ~/.bashrc snippet without editing your config)
@@ -129,11 +131,28 @@ curl -fsSL https://raw.githubusercontent.com/akazwz/bash-autosuggest/main/instal
 # Update later (re-run the installer, then reload Bash)
 curl -fsSL https://raw.githubusercontent.com/akazwz/bash-autosuggest/main/install.sh | sh && exec bash
 
-# Uninstall (removes ~/.local/lib/bash_autosuggest.so and the managed ~/.bashrc block)
+# Uninstall (removes ~/.local/lib/bash_autosuggest.so and every managed block the installer added)
 curl -fsSL https://raw.githubusercontent.com/akazwz/bash-autosuggest/main/install.sh | sh -s -- --uninstall
 ```
 
-### 2. Debian / Ubuntu `.deb` package
+### <a id="macos"></a>2. macOS (Apple Silicon)
+
+macOS ships Bash 3.2, which cannot load the plugin. Install Bash 5 with Homebrew, then use the one-line installer above:
+
+```bash
+brew install bash
+```
+
+To make it your shell, register it and switch (or set your terminal app to run `/opt/homebrew/bin/bash`):
+
+```bash
+echo /opt/homebrew/bin/bash | sudo tee -a /etc/shells
+chsh -s /opt/homebrew/bin/bash
+```
+
+macOS terminals start Bash as a login shell, which reads `~/.bash_profile` rather than `~/.bashrc`; `install.sh --update-bashrc` takes care of that.
+
+### 3. Debian / Ubuntu `.deb` package
 
 Download the `.deb` for `amd64` or `arm64` from [GitHub Releases](https://github.com/akazwz/bash-autosuggest/releases/latest) and install via `apt`:
 
@@ -144,25 +163,25 @@ sudo apt install ./bash-autosuggest_*_amd64.deb
 Then enable it in `~/.bashrc`:
 
 ```bash
-if [[ $- == *i* && -f /usr/lib/bash/bash_autosuggest.so ]]; then
+if [[ $- == *i* && ${BASH_VERSINFO[0]} -ge 5 && -f /usr/lib/bash/bash_autosuggest.so ]]; then
     enable -f /usr/lib/bash/bash_autosuggest.so bash_autosuggest 2>/dev/null && bash_autosuggest
 fi
 ```
 
-### 3. Build from source (zero crates, < 1 s compile)
+### 4. Build from source (zero crates, < 1 s compile)
 
 Requires Rust 1.100+ (managed via `mise` or `rustup`):
 
 ```bash
 git clone https://github.com/akazwz/bash-autosuggest.git
 cd bash-autosuggest
-mise run install   # or: cargo build --release
+mise run install   # or: cargo build --release (target/release/libbash_autosuggest.so, .dylib on macOS)
 ```
 
 Then add to the end of `~/.bashrc`:
 
 ```bash
-if [[ $- == *i* && -f "$HOME/.local/lib/bash_autosuggest.so" ]]; then
+if [[ $- == *i* && ${BASH_VERSINFO[0]} -ge 5 && -f "$HOME/.local/lib/bash_autosuggest.so" ]]; then
     enable -f "$HOME/.local/lib/bash_autosuggest.so" bash_autosuggest 2>/dev/null && bash_autosuggest
 fi
 ```
@@ -173,14 +192,17 @@ Open a new terminal or run `exec bash`.
 
 ## Requirements & Non-Goals
 
-- **Requirements**: Linux with Bash 5.x built with loadable builtin support (`enable -f`) and exported GNU Readline symbols (true by default on Debian 12/13, Ubuntu 22.04+, Fedora, Arch, RHEL 9+). Automatically disables itself on `TERM=dumb`.
+- **Requirements**: Bash 5.x built with loadable builtin support (`enable -f`) and exported GNU Readline symbols.
+  - **Linux** (`x86_64` / `aarch64`): true by default on Debian 12/13, Ubuntu 22.04+, Fedora, Arch, RHEL 9+.
+  - **macOS** (Apple Silicon): Homebrew Bash (`brew install bash`). The system `/bin/bash` 3.2 is not supported.
+  - Automatically disables itself on `TERM=dumb`.
 - **Non-Goals**: Interactive popup completion menus and multi-line AST editing. Keeping scope focused on inline history suggestions and fast single-pass syntax highlighting keeps this plugin sub-millisecond and conflict-free.
 
 ## Development
 
 ```bash
-mise run check      # fmt-check + clippy (warnings=deny) + unit tests + live PTY E2E tests
-mise run install    # build release .so and install to ~/.local/lib/bash_autosuggest.so
+mise run check      # fmt-check + clippy (warnings=deny) + unit tests + live PTY E2E tests (Bash 5.x first in PATH)
+mise run install    # build release library and install to ~/.local/lib/bash_autosuggest.so
 mise run uninstall  # remove ~/.local/lib/bash_autosuggest.so
 ```
 

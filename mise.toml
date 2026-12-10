@@ -23,16 +23,22 @@ description = "Build release shared library for Bash"
 run = "cargo build --release"
 
 [tasks.e2e]
-description = "Run live Bash PTY end-to-end tests against the release .so"
-depends = ["build"]
-run = "python3 tests/pty_e2e.py target/release/libbash_autosuggest.so"
-
-[tasks.install]
-description = "Build and install libbash_autosuggest.so to ~/.local/lib"
+description = "Run live Bash PTY end-to-end tests against the release library (needs Bash 5.x first in PATH)"
 depends = ["build"]
 run = """
+lib=target/release/libbash_autosuggest.so
+[ "$(uname -s)" = Darwin ] && lib=target/release/libbash_autosuggest.dylib
+python3 tests/pty_e2e.py "$lib"
+"""
+
+[tasks.install]
+description = "Build and install the release library to ~/.local/lib/bash_autosuggest.so"
+depends = ["build"]
+run = """
+lib=target/release/libbash_autosuggest.so
+[ "$(uname -s)" = Darwin ] && lib=target/release/libbash_autosuggest.dylib
 mkdir -p "$HOME/.local/lib"
-install -m 755 target/release/libbash_autosuggest.so "$HOME/.local/lib/bash_autosuggest.so"
+install -m 755 "$lib" "$HOME/.local/lib/bash_autosuggest.so"
 echo "Installed to $HOME/.local/lib/bash_autosuggest.so"
 """
 

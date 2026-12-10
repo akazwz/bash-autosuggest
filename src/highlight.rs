@@ -73,18 +73,29 @@ pub trait CommandResolver {
 /// Tracks deduplicated `$PATH` directories by `(dev, ino)` so symlinks like `/bin -> /usr/bin`
 /// are never probed twice, and invalidates in O(1) whenever `$PATH` or any directory's `mtime`
 /// changes (checked once per prompt in `rl_pre_input_hook`).
+///
+/// Environment variables (`PATH`, `HOME`) are read through the injected [`EnvLookup`] so the
+/// loadable builtin can observe variables exported by the live Bash session rather than the
+/// process environment captured at startup.
 pub struct PathExecCache {
+    env: EnvLookup,
     path_env: String,
+    home: Option<String>,
     dirs: Vec<(PathBuf, Option<SystemTime>)>,
     exec_cache: HashMap<String, bool>,
     path_exists_cache: HashMap<String, bool>,
     probe_buf: PathBuf,
 }
 
+/// Reads an exported environment variable by name.
+pub type EnvLookup = fn(&str) -> Option<String>;
+
 impl PathExecCache {
-    pub fn new() -> Self {
+    pub fn new(env: EnvLookup) -> Self {
         Self {
+            env,
             path_env: String::new(),
+            home: None,
             dirs: Vec::new(),
             exec_cache: HashMap::new(),
             path_exists_cache: HashMap::new(),
@@ -97,10 +108,11 @@ impl PathExecCache {
         self.path_exists_cache.clear();
     }
 
-    /// Refresh `$PATH` directory list and invalidate cached lookups in O(1) if `$PATH`
-    /// or any directory `mtime` changed (zero `readdir()` calls).
+    /// Refresh `$HOME` and the `$PATH` directory list, invalidating cached lookups in O(1)
+    /// if `$PATH` or any directory `mtime` changed (zero `readdir()` calls).
     pub fn refresh_if_needed(&mut self) {
-        let current_path = std::env::var("PATH").unwrap_or_default();
+        self.home = (self.env)("HOME");
+        let current_path = (self.env)("PATH").unwrap_or_default();
         let path_changed = current_path != self.path_env;
 
         if !path_changed && !self.dirs.is_empty() {
@@ -146,7 +158,7 @@ impl PathExecCache {
             return false;
         }
         if name.contains('/') {
-            let expanded = expand_tilde(name);
+            let expanded = expand_tilde(name, self.home.as_deref());
             return is_executable_file(&expanded);
         }
         if let Some(&cached) = self.exec_cache.get(name) {
@@ -186,17 +198,11 @@ impl PathExecCache {
         if let Some(&cached) = self.path_exists_cache.get(token) {
             return cached;
         }
-        let exists = expand_tilde(token).exists();
+        let exists = expand_tilde(token, self.home.as_deref()).exists();
         if self.path_exists_cache.len() < 128 {
             self.path_exists_cache.insert(token.to_owned(), exists);
         }
         exists
-    }
-}
-
-impl Default for PathExecCache {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -207,16 +213,14 @@ fn is_executable_file(path: &Path) -> bool {
     meta.is_file() && (meta.permissions().mode() & 0o111) != 0
 }
 
-fn expand_tilde(raw: &str) -> PathBuf {
-    if raw == "~"
-        && let Ok(home) = std::env::var("HOME")
-    {
-        return PathBuf::from(home);
-    }
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
-    {
-        return PathBuf::from(home).join(rest);
+fn expand_tilde(raw: &str, home: Option<&str>) -> PathBuf {
+    if let Some(home) = home {
+        if raw == "~" {
+            return PathBuf::from(home);
+        }
+        if let Some(rest) = raw.strip_prefix("~/") {
+            return PathBuf::from(home).join(rest);
+        }
     }
     PathBuf::from(raw)
 }
@@ -989,6 +993,31 @@ mod tests {
             .into_iter()
             .map(|s| (&line[s.start..s.end], s.kind))
             .collect()
+    }
+
+    #[test]
+    fn path_cache_reads_path_and_home_through_injected_lookup() {
+        fn shell(name: &str) -> Option<String> {
+            match name {
+                "PATH" => Some("/nonexistent_dir:/bin".to_owned()),
+                "HOME" => Some("/".to_owned()),
+                _ => None,
+            }
+        }
+        fn empty(_: &str) -> Option<String> {
+            None
+        }
+
+        let mut cache = PathExecCache::new(shell);
+        cache.refresh_if_needed();
+        assert!(cache.has_executable("sh"));
+        assert!(!cache.has_executable("definitely_not_a_cmd"));
+        assert!(cache.check_path_exists("~/bin"));
+
+        let mut cache = PathExecCache::new(empty);
+        cache.refresh_if_needed();
+        assert!(!cache.has_executable("sh"));
+        assert!(!cache.check_path_exists("~/bin"));
     }
 
     #[test]

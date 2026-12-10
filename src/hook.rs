@@ -7,16 +7,17 @@
 
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::ptr;
 
 use crate::ffi::{
-    BashLookupFunc, ISFUNC, Keymap, RL_STATE_SUPPRESS_MASK, RTLD_DEFAULT, RlCommandFunc,
-    RlHookFunc, RlIntVoidFunc, RlVoidFunc, dlsym, emacs_standard_keymap, fflush, fwrite,
-    history_length, history_list, rl_bind_keyseq_in_map, rl_display_prompt, rl_done, rl_end,
-    rl_end_of_line, rl_forward_char, rl_forward_word, rl_function_of_keyseq_len, rl_get_keymap,
-    rl_get_screen_size, rl_insert_text, rl_line_buffer, rl_newline, rl_outstream, rl_point,
-    rl_pre_input_hook, rl_prompt, rl_readline_state, rl_redisplay, rl_redisplay_function,
-    vi_insertion_keymap, vi_movement_keymap,
+    ISFUNC, Keymap, RL_STATE_SUPPRESS_MASK, RTLD_DEFAULT, RlCommandFunc, RlHookFunc, RlIntVoidFunc,
+    RlVintFunc, RlVoidFunc, dlsym, emacs_standard_keymap, fflush, find_alias, find_function,
+    find_shell_builtin, fwrite, get_string_value, history_length, history_list,
+    rl_bind_keyseq_in_map, rl_deprep_term_function, rl_deprep_terminal, rl_display_prompt, rl_done,
+    rl_end, rl_end_of_line, rl_forward_char, rl_forward_word, rl_function_of_keyseq_len,
+    rl_get_keymap, rl_get_screen_size, rl_insert_text, rl_line_buffer, rl_newline, rl_outstream,
+    rl_point, rl_pre_input_hook, rl_prep_term_function, rl_prep_terminal, rl_prompt,
+    rl_readline_state, rl_redisplay, rl_redisplay_function, rl_variable_value, vi_insertion_keymap,
+    vi_movement_keymap,
 };
 use crate::highlight::{
     CommandResolver, MAX_HIGHLIGHT_LEN, PathExecCache, Span, compute_repaint_plan,
@@ -79,25 +80,18 @@ impl BindingLookup {
     }
 }
 
-/// Optional Bash / Readline symbols resolved dynamically via `dlsym(RTLD_DEFAULT, ...)`
-/// so the `.so` stays ABI-compatible across Linux distributions and Bash 5.x builds.
+/// Readline symbols newer than the oldest supported Bash: `rl_mark_active_p` arrived in
+/// Readline 8.1, while Bash 5.0 bundles Readline 8.0. Resolved at runtime via
+/// `dlsym(RTLD_DEFAULT, ...)` so the library still loads where they are absent.
 #[derive(Clone, Copy)]
 struct DynamicSymbols {
-    find_shell_builtin: Option<BashLookupFunc>,
-    find_function: Option<BashLookupFunc>,
-    find_alias: Option<BashLookupFunc>,
     rl_mark_active_p: Option<RlIntVoidFunc>,
-    horizontal_scroll_mode: *const c_int,
 }
 
 impl DynamicSymbols {
     const fn empty() -> Self {
         Self {
-            find_shell_builtin: None,
-            find_function: None,
-            find_alias: None,
             rl_mark_active_p: None,
-            horizontal_scroll_mode: ptr::null(),
         }
     }
 
@@ -106,16 +100,16 @@ impl DynamicSymbols {
     /// # Safety
     /// Must be called on Bash's main thread inside a loaded Bash process.
     unsafe fn resolve() -> Self {
-        // SAFETY: Resolving standard Bash 5.x and Readline 8.x symbols with `dlsym`;
-        // every symbol is checked for null and cast to its documented C ABI signature.
+        // SAFETY: `rl_mark_active_p` has the C signature `int rl_mark_active_p(void)`;
+        // a null result (older Readline) is mapped to `None`.
         unsafe {
+            let ptr = dlsym(RTLD_DEFAULT, c"rl_mark_active_p".as_ptr());
             Self {
-                find_shell_builtin: resolve_lookup_fn(c"find_shell_builtin"),
-                find_function: resolve_lookup_fn(c"find_function"),
-                find_alias: resolve_lookup_fn(c"find_alias"),
-                rl_mark_active_p: resolve_int_void_fn(c"rl_mark_active_p"),
-                horizontal_scroll_mode: dlsym(RTLD_DEFAULT, c"_rl_horizontal_scroll_mode".as_ptr())
-                    .cast::<c_int>(),
+                rl_mark_active_p: if ptr.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*mut c_void, RlIntVoidFunc>(ptr))
+                },
             }
         }
     }
@@ -132,66 +126,44 @@ impl DynamicSymbols {
             false
         }
     }
-
-    /// Returns `true` if Readline horizontal scroll mode is currently enabled.
-    ///
-    /// # Safety
-    /// Must be called from Bash's main thread during a Readline callback.
-    unsafe fn is_horizontal_scroll(&self) -> bool {
-        if self.horizontal_scroll_mode.is_null() {
-            false
-        } else {
-            // SAFETY: `_rl_horizontal_scroll_mode` is a Readline global `int`.
-            unsafe { *self.horizontal_scroll_mode != 0 }
-        }
-    }
 }
 
-unsafe fn resolve_lookup_fn(name: &CStr) -> Option<BashLookupFunc> {
-    // SAFETY: Caller guarantees `name` is a Bash lookup symbol taking `const char *` and returning a pointer.
+/// Returns `true` if the user enabled Readline's `horizontal-scroll-mode`.
+///
+/// # Safety
+/// Must be called from Bash's main thread.
+unsafe fn is_horizontal_scroll() -> bool {
+    // SAFETY: `rl_variable_value` returns null or a NUL-terminated static string ("on"/"off"
+    // for boolean variables) owned by Readline.
     unsafe {
-        let ptr = dlsym(RTLD_DEFAULT, name.as_ptr());
-        if ptr.is_null() {
-            None
-        } else {
-            Some(std::mem::transmute::<*mut c_void, BashLookupFunc>(ptr))
-        }
+        let value = rl_variable_value(c"horizontal-scroll-mode".as_ptr());
+        !value.is_null() && CStr::from_ptr(value).to_bytes().eq_ignore_ascii_case(b"on")
     }
 }
 
-unsafe fn resolve_int_void_fn(name: &CStr) -> Option<RlIntVoidFunc> {
-    // SAFETY: Caller guarantees `name` is a Readline function with signature `int fn(void)`.
-    unsafe {
-        let ptr = dlsym(RTLD_DEFAULT, name.as_ptr());
-        if ptr.is_null() {
-            None
-        } else {
-            Some(std::mem::transmute::<*mut c_void, RlIntVoidFunc>(ptr))
-        }
-    }
-}
-
-/// Zero-fork in-process command resolver backed by cached `$PATH` + Bash lookup symbols.
+/// Zero-fork in-process command resolver backed by cached `$PATH` + Bash's own lookup tables.
 struct BashResolver<'a> {
-    syms: DynamicSymbols,
     path_cache: &'a mut PathExecCache,
     cstr_buf: &'a mut Vec<u8>,
 }
 
 impl BashResolver<'_> {
-    fn lookup_bash_symbol(&mut self, func: Option<BashLookupFunc>, word: &str) -> bool {
-        let Some(f) = func else {
-            return false;
-        };
+    /// Whether `word` names a Bash builtin, alias, or shell function in the live session.
+    fn is_shell_command(&mut self, word: &str) -> bool {
         if word.as_bytes().contains(&0) {
             return false;
         }
         self.cstr_buf.clear();
         self.cstr_buf.extend_from_slice(word.as_bytes());
         self.cstr_buf.push(0);
-        // SAFETY: `self.cstr_buf` is NUL-terminated and `f` is a resolved Bash lookup function
+        let name = self.cstr_buf.as_ptr().cast::<c_char>();
+        // SAFETY: `name` is NUL-terminated; Bash's lookup functions only read it and are
         // invoked synchronously on Bash's main thread.
-        unsafe { !f(self.cstr_buf.as_ptr().cast::<c_char>()).is_null() }
+        unsafe {
+            find_shell_builtin(name).is_some()
+                || !find_alias(name).is_null()
+                || !find_function(name).is_null()
+        }
     }
 }
 
@@ -206,9 +178,7 @@ impl CommandResolver for BashResolver<'_> {
         if word.contains('/') {
             return false;
         }
-        self.lookup_bash_symbol(self.syms.find_shell_builtin, word)
-            || self.lookup_bash_symbol(self.syms.find_alias, word)
-            || self.lookup_bash_symbol(self.syms.find_function, word)
+        self.is_shell_command(word)
     }
 
     fn path_exists(&mut self, word: &str) -> bool {
@@ -230,6 +200,8 @@ struct HookState {
     style: String,
     orig_redisplay: Option<RlVoidFunc>,
     orig_pre_input: Option<RlHookFunc>,
+    orig_prep: Option<RlVintFunc>,
+    orig_deprep: Option<RlVoidFunc>,
     emacs_fallbacks: KeymapFallbacks,
     vi_fallbacks: KeymapFallbacks,
     saved_bindings: Vec<SavedBinding>,
@@ -251,6 +223,8 @@ impl HookState {
             style: String::new(),
             orig_redisplay: None,
             orig_pre_input: None,
+            orig_prep: None,
+            orig_deprep: None,
             emacs_fallbacks: KeymapFallbacks::empty(),
             vi_fallbacks: KeymapFallbacks::empty(),
             saved_bindings: Vec::new(),
@@ -278,8 +252,32 @@ thread_local! {
     static STATE: RefCell<HookState> = const { RefCell::new(HookState::new()) };
 }
 
+/// Read a shell variable (`PATH`, `HOME`, `TERM`, settings) as the live Bash session sees it.
+///
+/// Uses Bash's loadable-builtin API `get_string_value()` rather than `getenv()`: Bash keeps
+/// variables in its own tables and only materializes the C `environ` for child processes, so
+/// `getenv()` misses anything set after startup (e.g. `PATH` edits in `~/.bashrc`).
+fn shell_env(name: &str) -> Option<String> {
+    let name = CString::new(name).ok()?;
+    // SAFETY: `name` is NUL-terminated; the returned pointer is either null or a NUL-terminated
+    // string owned by Bash that stays valid until the variable is modified, and we copy it out
+    // immediately on Bash's single main thread.
+    unsafe {
+        let value = get_string_value(name.as_ptr());
+        if value.is_null() {
+            None
+        } else {
+            CStr::from_ptr(value).to_str().ok().map(str::to_owned)
+        }
+    }
+}
+
+fn new_path_cache() -> PathExecCache {
+    PathExecCache::new(shell_env)
+}
+
 fn load_style_from_env() -> String {
-    if let Ok(val) = std::env::var("BASH_AUTOSUGGEST_STYLE")
+    if let Some(val) = shell_env("BASH_AUTOSUGGEST_STYLE")
         && let Some(clean) = sanitize_sgr_style(&val)
     {
         return clean.to_owned();
@@ -288,9 +286,7 @@ fn load_style_from_env() -> String {
 }
 
 fn load_highlight_from_env() -> bool {
-    std::env::var("BASH_AUTOSUGGEST_HIGHLIGHT")
-        .map(|val| parse_bool_env(&val))
-        .unwrap_or(true)
+    shell_env("BASH_AUTOSUGGEST_HIGHLIGHT").is_none_or(|val| parse_bool_env(&val))
 }
 
 /// Write raw bytes to Readline's `rl_outstream` and flush immediately.
@@ -544,7 +540,7 @@ unsafe extern "C" fn custom_redisplay() {
                     let repaint_plan = if st.highlight_enabled
                         && line.len() <= MAX_HIGHLIGHT_LEN
                         && !st.syms.is_mark_active()
-                        && !st.syms.is_horizontal_scroll()
+                        && !is_horizontal_scroll()
                     {
                         compute_repaint_plan(prompt_bytes, line, point, screen_cols)
                     } else {
@@ -553,7 +549,6 @@ unsafe extern "C" fn custom_redisplay() {
 
                     if let Some(plan) = repaint_plan {
                         let HookState {
-                            syms,
                             path_cache,
                             cstr_buf,
                             spans,
@@ -563,9 +558,8 @@ unsafe extern "C" fn custom_redisplay() {
                             ghost_drawn,
                             ..
                         } = &mut *st;
-                        let cache = path_cache.get_or_insert_with(PathExecCache::new);
+                        let cache = path_cache.get_or_insert_with(new_path_cache);
                         let mut resolver = BashResolver {
-                            syms: *syms,
                             path_cache: cache,
                             cstr_buf,
                         };
@@ -636,6 +630,54 @@ unsafe extern "C" fn custom_redisplay() {
     }
 }
 
+/// Wrapped `rl_prep_term_function`: install the redisplay hook only once Readline owns the
+/// terminal for an editing session.
+///
+/// GNU Readline treats any custom `rl_redisplay_function` as "no terminal": while one is
+/// installed, `_rl_init_terminal_io()` skips terminfo entirely and falls back to a dumb
+/// terminal (no cursor-up, horizontal scrolling of long lines, bracketed paste and the active
+/// region forced off for the rest of the session). That initialization runs on the first
+/// `readline()` call — after `~/.bashrc` has loaded us — and again whenever Bash reassigns
+/// `TERM`/`TERMINFO`/`TERMCAP` between prompts. Readline always calls the prep function after
+/// initializing the terminal and the deprep function whenever it releases it (line accepted,
+/// EOF, or a signal), so pairing the hook with prep/deprep guarantees terminal
+/// initialization never observes it.
+unsafe extern "C" fn custom_prep_terminal(meta_flag: c_int) {
+    let (enabled, orig) = STATE.with(|cell| {
+        cell.try_borrow()
+            .map(|st| (st.enabled, st.orig_prep))
+            .unwrap_or((false, None))
+    });
+    // SAFETY: Invoked by GNU Readline on Bash's main thread; `orig` was captured from
+    // Readline's `rl_prep_term_function`.
+    unsafe {
+        if let Some(f) = orig {
+            f(meta_flag);
+        }
+        if enabled {
+            rl_redisplay_function = Some(custom_redisplay);
+        }
+    }
+}
+
+/// Wrapped `rl_deprep_term_function`: restore the original redisplay function before Readline
+/// hands the terminal back to Bash (see [`custom_prep_terminal`]).
+unsafe extern "C" fn custom_deprep_terminal() {
+    let (orig_redisplay, orig_deprep) = STATE.with(|cell| {
+        cell.try_borrow()
+            .map(|st| (st.orig_redisplay, st.orig_deprep))
+            .unwrap_or((None, None))
+    });
+    // SAFETY: Invoked by GNU Readline on Bash's main thread; both pointers were captured from
+    // Readline's own globals.
+    unsafe {
+        rl_redisplay_function = orig_redisplay.or(Some(rl_redisplay));
+        if let Some(f) = orig_deprep {
+            f();
+        }
+    }
+}
+
 /// Reset per-prompt state cleanly at the start of every new Readline input cycle.
 unsafe extern "C" fn custom_pre_input_hook() -> c_int {
     let mut rows: c_int = 0;
@@ -651,7 +693,7 @@ unsafe extern "C" fn custom_pre_input_hook() -> c_int {
         st.last_screen_size = if cols > 0 { Some((rows, cols)) } else { None };
         st.suggestion.clear();
         if st.highlight_enabled {
-            let cache = st.path_cache.get_or_insert_with(PathExecCache::new);
+            let cache = st.path_cache.get_or_insert_with(new_path_cache);
             cache.invalidate_prompt_cache();
             cache.refresh_if_needed();
         }
@@ -926,7 +968,7 @@ unsafe fn capture_fallbacks(keymap: Keymap) -> KeymapFallbacks {
 
 /// Enable autosuggest hooks and keybindings (idempotent; no-op on `TERM=dumb`).
 pub fn enable() {
-    let term = std::env::var("TERM").ok();
+    let term = shell_env("TERM");
     if !is_supported_term(term.as_deref()) {
         return;
     }
@@ -939,7 +981,7 @@ pub fn enable() {
         st.highlight_enabled = load_highlight_from_env();
 
         if st.highlight_enabled {
-            let cache = st.path_cache.get_or_insert_with(PathExecCache::new);
+            let cache = st.path_cache.get_or_insert_with(new_path_cache);
             cache.refresh_if_needed();
         }
 
@@ -972,7 +1014,25 @@ pub fn enable() {
                 other => other.or(Some(rl_redisplay as RlVoidFunc)),
             };
             st.orig_redisplay = orig_r;
-            rl_redisplay_function = Some(custom_redisplay);
+            // The redisplay hook itself is installed by `custom_prep_terminal` at the start of
+            // the next editing session, never while Readline may (re)initialize the terminal.
+            rl_redisplay_function = orig_r;
+
+            st.orig_prep = match rl_prep_term_function {
+                Some(f) if std::ptr::fn_addr_eq(f, custom_prep_terminal as RlVintFunc) => {
+                    Some(rl_prep_terminal as RlVintFunc)
+                }
+                other => other,
+            };
+            rl_prep_term_function = Some(custom_prep_terminal);
+
+            st.orig_deprep = match rl_deprep_term_function {
+                Some(f) if std::ptr::fn_addr_eq(f, custom_deprep_terminal as RlVoidFunc) => {
+                    Some(rl_deprep_terminal as RlVoidFunc)
+                }
+                other => other,
+            };
+            rl_deprep_term_function = Some(custom_deprep_terminal);
 
             st.orig_pre_input = match rl_pre_input_hook {
                 Some(f) if std::ptr::fn_addr_eq(f, custom_pre_input_hook as RlHookFunc) => None,
@@ -1038,6 +1098,8 @@ pub fn disable() {
         unsafe {
             rl_redisplay_function = st.orig_redisplay.take().or(Some(rl_redisplay));
             rl_pre_input_hook = st.orig_pre_input.take();
+            rl_prep_term_function = st.orig_prep.take();
+            rl_deprep_term_function = st.orig_deprep.take();
 
             for saved in st.saved_bindings.drain(..).rev() {
                 rl_bind_keyseq_in_map(
@@ -1063,7 +1125,7 @@ pub fn set_highlight(enabled: bool) {
         };
         st.highlight_enabled = enabled;
         if enabled {
-            let cache = st.path_cache.get_or_insert_with(PathExecCache::new);
+            let cache = st.path_cache.get_or_insert_with(new_path_cache);
             cache.refresh_if_needed();
         }
     });

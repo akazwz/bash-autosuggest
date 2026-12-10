@@ -46,6 +46,35 @@ jobs:
           name: bash_autosuggest-linux-x86_64
           path: target/release/libbash_autosuggest.so
 
+  macos:
+    name: Build, Lint & E2E (macOS arm64 / Homebrew Bash)
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install Rust 1.100.0 and Homebrew Bash
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
+          rustup default 1.100.0
+          brew install bash
+
+      - name: Clippy
+        env:
+          CARGO_BUILD_WARNINGS: deny
+        run: cargo clippy --all-targets
+
+      - name: Unit tests
+        run: cargo test
+
+      - name: Build release shared library
+        run: cargo build --release
+
+      - name: Live Bash PTY E2E tests
+        run: |
+          BASH5="$(brew --prefix)/bin/bash"
+          "$BASH5" --version | head -n 1
+          python3 tests/pty_e2e.py --bash "$BASH5" target/release/libbash_autosuggest.dylib
+
   compat-matrix:
     name: Cross-distro E2E (${{ matrix.image }})
     needs: check

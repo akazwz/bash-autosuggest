@@ -6,6 +6,9 @@
 //! bash_autosuggest
 //! ```
 
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+compile_error!("bash-autosuggest supports Linux and macOS only");
+
 pub mod ffi;
 #[forbid(unsafe_code)]
 pub mod highlight;

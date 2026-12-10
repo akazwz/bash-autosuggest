@@ -1,4 +1,4 @@
-//! Low-level FFI declarations for Bash 5.2 loadable builtins, GNU Readline 8.2,
+//! Low-level FFI declarations for Bash 5.x loadable builtins, GNU Readline 8.x,
 //! and minimal C stdio helpers.
 
 #![allow(non_camel_case_types)]
@@ -54,17 +54,26 @@ pub type RlCommandFunc = unsafe extern "C" fn(c_int, c_int) -> c_int;
 /// Readline void callback (`rl_voidfunc_t`, used by `rl_redisplay_function`).
 pub type RlVoidFunc = unsafe extern "C" fn();
 
+/// Readline terminal-prep callback (`rl_vintfunc_t`, used by `rl_prep_term_function`).
+pub type RlVintFunc = unsafe extern "C" fn(c_int);
+
 /// Readline hook callback (`rl_hook_func_t`, used by `rl_pre_input_hook`).
 pub type RlHookFunc = unsafe extern "C" fn() -> c_int;
-
-/// Bash lookup function signature (`find_shell_builtin`, `find_function`, `find_alias`).
-pub type BashLookupFunc = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 
 /// Readline `rl_mark_active_p()` signature (Readline 8.1+).
 pub type RlIntVoidFunc = unsafe extern "C" fn() -> c_int;
 
-/// `RTLD_DEFAULT` handle on Linux glibc (`(void *) 0`).
+/// `RTLD_DEFAULT` pseudo-handle from `<dlfcn.h>`: searches every loaded image in load order.
+///
+/// glibc defines it as `(void *) 0`.
+#[cfg(target_os = "linux")]
 pub const RTLD_DEFAULT: *mut c_void = std::ptr::null_mut();
+
+/// `RTLD_DEFAULT` pseudo-handle from `<dlfcn.h>`: searches every loaded image in load order.
+///
+/// Apple's dyld defines it as `(void *) -2`; a null handle is not a valid search scope there.
+#[cfg(target_os = "macos")]
+pub const RTLD_DEFAULT: *mut c_void = -2_isize as *mut c_void;
 
 /// Bash `WORD_DESC` from `command.h`.
 #[repr(C)]
@@ -83,7 +92,7 @@ pub struct WordList {
 /// Bash builtin entry function (`sh_builtin_func_t`).
 pub type ShBuiltinFunc = unsafe extern "C" fn(*mut WordList) -> c_int;
 
-/// Bash `struct builtin` from `builtins.h` (ABI-stable across Bash 5.x on x86_64).
+/// Bash `struct builtin` from `builtins.h` (unchanged across Bash 5.x on LP64 targets).
 #[repr(C)]
 pub struct BashBuiltin {
     pub name: *const c_char,
@@ -121,6 +130,8 @@ unsafe extern "C" {
     pub static mut rl_readline_state: c_ulong;
     pub static mut rl_redisplay_function: Option<RlVoidFunc>;
     pub static mut rl_pre_input_hook: Option<RlHookFunc>;
+    pub static mut rl_prep_term_function: Option<RlVintFunc>;
+    pub static mut rl_deprep_term_function: Option<RlVoidFunc>;
     pub static mut rl_outstream: *mut File;
     pub static mut rl_display_prompt: *const c_char;
     pub static mut rl_prompt: *const c_char;
@@ -133,6 +144,8 @@ unsafe extern "C" {
     // --- GNU Readline functions ---
     pub fn rl_get_keymap() -> Keymap;
     pub fn rl_redisplay();
+    pub fn rl_prep_terminal(meta_flag: c_int);
+    pub fn rl_deprep_terminal();
     pub fn rl_insert_text(text: *const c_char) -> c_int;
     pub fn rl_forward_char(count: c_int, key: c_int) -> c_int;
     pub fn rl_end_of_line(count: c_int, key: c_int) -> c_int;
@@ -151,9 +164,17 @@ unsafe extern "C" {
         type_out: *mut c_int,
     ) -> Option<RlCommandFunc>;
 
+    pub fn rl_variable_value(variable: *const c_char) -> *mut c_char;
+
     // --- GNU Readline history ---
     pub static mut history_length: c_int;
     pub fn history_list() -> *mut *mut HistEntry;
+
+    // --- Bash loadable-builtin API (`variables.h`, `builtins/common.h`, `alias.h`) ---
+    pub fn get_string_value(name: *const c_char) -> *mut c_char;
+    pub fn find_shell_builtin(name: *const c_char) -> Option<ShBuiltinFunc>;
+    pub fn find_function(name: *const c_char) -> *mut c_void;
+    pub fn find_alias(name: *const c_char) -> *mut c_void;
 
     // --- C stdio & dynamic linker ---
     pub fn fwrite(ptr: *const c_void, size: usize, nmemb: usize, stream: *mut File) -> usize;
