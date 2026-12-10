@@ -510,7 +510,10 @@ mod tests {
     #[test]
     fn computes_cursor_rows_from_prompt_start_for_sigwinch_clear() {
         // Unwrapped single-line prompt
-        assert_eq!(cursor_rows_from_prompt_start(b"user@host:~/dir $ ", "", 80), 0);
+        assert_eq!(
+            cursor_rows_from_prompt_start(b"user@host:~/dir $ ", "", 80),
+            0
+        );
 
         // Exact width stays on row 0 (VT100 pending wrap)
         assert_eq!(cursor_rows_from_prompt_start(b"0123456789", "", 10), 0);
