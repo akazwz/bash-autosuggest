@@ -97,6 +97,10 @@ Keyboard -> /bin/bash (native GNU Readline handles editing, Tab, Ctrl+R, UTF-8)
                 |     -> reads Bash's live in-memory history_list() (byte-prefix match, 0 allocations)
                 |     -> repaints syntax-highlighted input + grey ghost suffix after cursor
                 |
+                +-- rl_attempted_completion_function hook
+                |     -> erases ghost text before matches are listed; Tab and other completion keys
+                |        stay bound to Readline's own commands (double-Tab listing, menu-complete)
+                |
                 +-- Right Arrow / End / Ctrl+F / Alt+Right / Alt+f (when at EOL)
                       -> inserts suffix natively via rl_insert_text()
 ```

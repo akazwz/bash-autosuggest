@@ -57,6 +57,10 @@ pub type RlVoidFunc = unsafe extern "C" fn();
 /// Readline terminal-prep callback (`rl_vintfunc_t`, used by `rl_prep_term_function`).
 pub type RlVintFunc = unsafe extern "C" fn(c_int);
 
+/// Readline completion-attempt callback (`rl_completion_func_t`, used by
+/// `rl_attempted_completion_function`).
+pub type RlCompletionFunc = unsafe extern "C" fn(*const c_char, c_int, c_int) -> *mut *mut c_char;
+
 /// Readline hook callback (`rl_hook_func_t`, used by `rl_pre_input_hook`).
 pub type RlHookFunc = unsafe extern "C" fn() -> c_int;
 
@@ -132,6 +136,7 @@ unsafe extern "C" {
     pub static mut rl_pre_input_hook: Option<RlHookFunc>;
     pub static mut rl_prep_term_function: Option<RlVintFunc>;
     pub static mut rl_deprep_term_function: Option<RlVoidFunc>;
+    pub static mut rl_attempted_completion_function: Option<RlCompletionFunc>;
     pub static mut rl_outstream: *mut File;
     pub static mut rl_display_prompt: *const c_char;
     pub static mut rl_prompt: *const c_char;

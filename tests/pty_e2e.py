@@ -5,6 +5,7 @@ import argparse
 import fcntl
 import os
 import pty
+import re
 import select
 import shutil
 import struct
@@ -48,6 +49,7 @@ def spawn_bash(
     cols: int = 80,
     term: str = "xterm-256color",
     rcfile: str | None = None,
+    inputrc: str | None = None,
 ) -> tuple[int, int, str]:
     """Start an interactive Bash on a PTY and load the builtin.
 
@@ -66,6 +68,8 @@ def spawn_bash(
         os.environ["HISTSIZE"] = "20000"
         os.environ["HISTFILESIZE"] = "20000"
         os.environ["PS1"] = "$ "
+        if inputrc is not None:
+            os.environ["INPUTRC"] = inputrc
         if rcfile:
             os.execv(BASH, [BASH, "--noprofile", "--rcfile", rcfile, "-i"])
         os.execv(BASH, [BASH, "--norc", "--noprofile", "-i"])
@@ -509,6 +513,77 @@ def test_loaded_from_bashrc_keeps_terminal_capabilities(so_path: str) -> None:
         os.unlink(rc_path)
 
 
+def run_completion_session(so_path: str, rc_body: str, keys: bytes) -> bytes:
+    """Type `echo <dir>/alpha_`, press `keys`, then Enter; return everything Bash printed.
+
+    The directory holds three `alpha_*` files so completion is ambiguous, and history holds an
+    `alpha_` command so ghost text is on screen when completion starts.
+    """
+    work = tempfile.mkdtemp(prefix="bash_autosuggest_comp_")
+    for name in ("alpha_one", "alpha_three", "alpha_two"):
+        open(os.path.join(work, name), "w").close()
+    rc_fd, rc_path = tempfile.mkstemp(prefix="bash_autosuggest_rc_")
+    with os.fdopen(rc_fd, "w", encoding="utf-8") as f:
+        f.write(rc_body.replace("{so}", so_path) + "\n")
+    # An empty INPUTRC pins Readline's stock completion behavior regardless of the host's
+    # ~/.inputrc (e.g. show-all-if-ambiguous or colored-completion-prefix).
+    pid, fd, hist_path = spawn_bash(
+        so_path,
+        [f"echo {work}/alpha_zzz_from_history"],
+        cols=200,
+        rcfile=rc_path,
+        inputrc=os.devnull,
+    )
+    try:
+        os.write(fd, f"echo {work}/alpha_".encode())
+        out, _ = read_until_idle(fd, idle=0.2)
+        assert b"zzz_from_history" in out, f"ghost text not shown before completion: {out!r}"
+        transcript = b""
+        for key in keys:
+            os.write(fd, bytes([key]))
+            chunk, _ = read_until_idle(fd, idle=0.25)
+            transcript += chunk
+        os.write(fd, b"\r")
+        chunk, _ = read_until_idle(fd, idle=0.3)
+        return transcript + chunk
+    finally:
+        cleanup(pid, fd, hist_path)
+        os.unlink(rc_path)
+        for name in os.listdir(work):
+            os.unlink(os.path.join(work, name))
+        os.rmdir(work)
+
+
+def strip_ansi(data: bytes) -> bytes:
+    return re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b[78]", b"", data)
+
+
+def test_completion_keys_keep_readline_semantics(so_path: str) -> None:
+    load = "enable -f {so} bash_autosuggest && bash_autosuggest"
+
+    # Default `complete`: the second consecutive Tab lists every match.
+    out = run_completion_session(so_path, load, b"\t\t")
+    plain = strip_ansi(out)
+    assert all(n in plain for n in (b"alpha_one", b"alpha_three", b"alpha_two")), (
+        f"second Tab did not list matches: {out!r}"
+    )
+    assert b"\x1b[K" in out, f"completion did not erase ghost text first: {out!r}"
+    print("[PASS] Second Tab lists all matches with ghost text erased")
+
+    # `menu-complete` bound before and after loading: consecutive Tabs cycle through matches
+    # (alpha_one -> alpha_three), and the accepted line is the second match.
+    for order, rc in (
+        ("before", "bind 'TAB: menu-complete'\n" + load),
+        ("after", load + "\nbind 'TAB: menu-complete'"),
+    ):
+        out = run_completion_session(so_path, rc, b"\t\t")
+        tail = strip_ansi(out).split(b"\r\n")
+        assert any(line.endswith(b"/alpha_three") for line in tail), (
+            f"menu-complete bound {order} loading did not cycle to the second match: {out!r}"
+        )
+        print(f"[PASS] menu-complete bound {order} loading cycles through matches")
+
+
 def test_10k_history_stress(so_path: str) -> None:
     history = ["agy target-at-very-beginning"] + [f"cmd_{i} --arg={i}" for i in range(10_000)]
     pid, fd, hist_path = spawn_bash(so_path, history, cols=80)
@@ -557,6 +632,7 @@ def main() -> int:
     test_syntax_highlighting(so_path)
     test_sigwinch_resize_clears_prompt(so_path)
     test_loaded_from_bashrc_keeps_terminal_capabilities(so_path)
+    test_completion_keys_keep_readline_semantics(so_path)
     test_10k_history_stress(so_path)
     print("All PTY E2E tests passed!")
     return 0

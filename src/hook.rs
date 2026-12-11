@@ -9,15 +9,15 @@ use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 
 use crate::ffi::{
-    ISFUNC, Keymap, RL_STATE_SUPPRESS_MASK, RTLD_DEFAULT, RlCommandFunc, RlHookFunc, RlIntVoidFunc,
-    RlVintFunc, RlVoidFunc, dlsym, emacs_standard_keymap, fflush, find_alias, find_function,
-    find_shell_builtin, fwrite, get_string_value, history_length, history_list,
-    rl_bind_keyseq_in_map, rl_deprep_term_function, rl_deprep_terminal, rl_display_prompt, rl_done,
-    rl_end, rl_end_of_line, rl_forward_char, rl_forward_word, rl_function_of_keyseq_len,
-    rl_get_keymap, rl_get_screen_size, rl_insert_text, rl_line_buffer, rl_newline, rl_outstream,
-    rl_point, rl_pre_input_hook, rl_prep_term_function, rl_prep_terminal, rl_prompt,
-    rl_readline_state, rl_redisplay, rl_redisplay_function, rl_variable_value, vi_insertion_keymap,
-    vi_movement_keymap,
+    ISFUNC, Keymap, RL_STATE_SUPPRESS_MASK, RTLD_DEFAULT, RlCommandFunc, RlCompletionFunc,
+    RlHookFunc, RlIntVoidFunc, RlVintFunc, RlVoidFunc, dlsym, emacs_standard_keymap, fflush,
+    find_alias, find_function, find_shell_builtin, fwrite, get_string_value, history_length,
+    history_list, rl_attempted_completion_function, rl_bind_keyseq_in_map, rl_deprep_term_function,
+    rl_deprep_terminal, rl_display_prompt, rl_done, rl_end, rl_end_of_line, rl_forward_char,
+    rl_forward_word, rl_function_of_keyseq_len, rl_get_keymap, rl_get_screen_size, rl_insert_text,
+    rl_line_buffer, rl_newline, rl_outstream, rl_point, rl_pre_input_hook, rl_prep_term_function,
+    rl_prep_terminal, rl_prompt, rl_readline_state, rl_redisplay, rl_redisplay_function,
+    rl_variable_value, vi_insertion_keymap, vi_movement_keymap,
 };
 use crate::highlight::{
     CommandResolver, MAX_HIGHLIGHT_LEN, PathExecCache, Span, compute_repaint_plan,
@@ -47,7 +47,6 @@ struct KeymapFallbacks {
     alt_right: Option<RlCommandFunc>,
     alt_f: Option<RlCommandFunc>,
     newline: Option<RlCommandFunc>,
-    tab: Option<RlCommandFunc>,
 }
 
 impl KeymapFallbacks {
@@ -59,7 +58,6 @@ impl KeymapFallbacks {
             alt_right: None,
             alt_f: None,
             newline: None,
-            tab: None,
         }
     }
 }
@@ -202,6 +200,7 @@ struct HookState {
     orig_pre_input: Option<RlHookFunc>,
     orig_prep: Option<RlVintFunc>,
     orig_deprep: Option<RlVoidFunc>,
+    orig_attempted_completion: Option<RlCompletionFunc>,
     emacs_fallbacks: KeymapFallbacks,
     vi_fallbacks: KeymapFallbacks,
     saved_bindings: Vec<SavedBinding>,
@@ -225,6 +224,7 @@ impl HookState {
             orig_pre_input: None,
             orig_prep: None,
             orig_deprep: None,
+            orig_attempted_completion: None,
             emacs_fallbacks: KeymapFallbacks::empty(),
             vi_fallbacks: KeymapFallbacks::empty(),
             saved_bindings: Vec::new(),
@@ -656,6 +656,18 @@ unsafe extern "C" fn custom_prep_terminal(meta_flag: c_int) {
         }
         if enabled {
             rl_redisplay_function = Some(custom_redisplay);
+            // Bash installs its completion function lazily on the first `readline()` call and
+            // reinstalls it after signals (`bashline_reset`), and `read -e` swaps it out, so the
+            // completion hook is (re)captured for every editing session rather than once.
+            let current = rl_attempted_completion_function;
+            if !is_custom_attempted_completion(current) {
+                STATE.with(|cell| {
+                    if let Ok(mut st) = cell.try_borrow_mut() {
+                        st.orig_attempted_completion = current;
+                    }
+                });
+                rl_attempted_completion_function = Some(custom_attempted_completion);
+            }
         }
     }
 }
@@ -663,15 +675,24 @@ unsafe extern "C" fn custom_prep_terminal(meta_flag: c_int) {
 /// Wrapped `rl_deprep_term_function`: restore the original redisplay function before Readline
 /// hands the terminal back to Bash (see [`custom_prep_terminal`]).
 unsafe extern "C" fn custom_deprep_terminal() {
-    let (orig_redisplay, orig_deprep) = STATE.with(|cell| {
+    let (orig_redisplay, orig_deprep, orig_completion) = STATE.with(|cell| {
         cell.try_borrow()
-            .map(|st| (st.orig_redisplay, st.orig_deprep))
-            .unwrap_or((None, None))
+            .map(|st| {
+                (
+                    st.orig_redisplay,
+                    st.orig_deprep,
+                    st.orig_attempted_completion,
+                )
+            })
+            .unwrap_or((None, None, None))
     });
-    // SAFETY: Invoked by GNU Readline on Bash's main thread; both pointers were captured from
+    // SAFETY: Invoked by GNU Readline on Bash's main thread; all pointers were captured from
     // Readline's own globals.
     unsafe {
         rl_redisplay_function = orig_redisplay.or(Some(rl_redisplay));
+        if is_custom_attempted_completion(rl_attempted_completion_function) {
+            rl_attempted_completion_function = orig_completion;
+        }
         if let Some(f) = orig_deprep {
             f();
         }
@@ -886,20 +907,37 @@ unsafe extern "C" fn clear_and_newline(count: c_int, key: c_int) -> c_int {
     }
 }
 
-/// Erase ghost text before running Tab completion so candidate lists never leave residue.
-unsafe extern "C" fn clear_and_tab(count: c_int, key: c_int) -> c_int {
-    // SAFETY: Invoked by GNU Readline on Bash's main thread.
+/// Wrapped `rl_attempted_completion_function`: erase ghost text before Readline generates and
+/// possibly lists completion matches, so candidate lists never leave residue.
+///
+/// Readline calls this at the start of every completion attempt, whichever command triggered it
+/// (`complete`, `menu-complete`, `possible-completions`, ...). Hooking here instead of rebinding
+/// Tab keeps the completion keys bound to Readline's own commands, which its "same command as
+/// last time" checks on `rl_last_func` depend on.
+unsafe extern "C" fn custom_attempted_completion(
+    text: *const c_char,
+    start: c_int,
+    end: c_int,
+) -> *mut *mut c_char {
+    // SAFETY: Invoked by GNU Readline on Bash's main thread; `orig` was captured from
+    // Readline's own `rl_attempted_completion_function` and receives the arguments unchanged.
     unsafe {
         clear_ghost_if_drawn();
-        STATE.with(|cell| {
-            if let Ok(mut st) = cell.try_borrow_mut() {
+        let orig = STATE.with(|cell| {
+            cell.try_borrow_mut().ok().and_then(|mut st| {
                 st.suggestion.clear();
-            }
+                st.orig_attempted_completion
+            })
         });
-
-        let orig = current_fallbacks().tab;
-        if let Some(f) = orig { f(count, key) } else { 0 }
+        match orig {
+            Some(f) => f(text, start, end),
+            None => std::ptr::null_mut(),
+        }
     }
+}
+
+fn is_custom_attempted_completion(f: Option<RlCompletionFunc>) -> bool {
+    f.is_some_and(|f| std::ptr::fn_addr_eq(f, custom_attempted_completion as RlCompletionFunc))
 }
 
 unsafe fn lookup_binding(keymap: Keymap, seq: &[u8]) -> BindingLookup {
@@ -961,7 +999,6 @@ unsafe fn capture_fallbacks(keymap: Keymap) -> KeymapFallbacks {
             newline: lookup_binding(keymap, b"\r\0")
                 .as_func()
                 .or(Some(rl_newline)),
-            tab: lookup_binding(keymap, b"\t\0").as_func(),
         }
     }
 }
@@ -1046,11 +1083,12 @@ pub fn enable() {
             st.emacs_fallbacks = capture_fallbacks(emacs_map);
             st.vi_fallbacks = capture_fallbacks(vi_map);
 
-            let emacs_has_tab = st.emacs_fallbacks.tab.is_some();
-            let vi_has_tab = st.vi_fallbacks.tab.is_some();
-
-            // Shared arrow / End / Enter / Tab bindings for both emacs and vi-insert keymaps.
-            for (map, has_tab) in [(emacs_map, emacs_has_tab), (vi_map, vi_has_tab)] {
+            // Shared arrow / End / Enter bindings for both emacs and vi-insert keymaps.
+            // Completion keys are deliberately left alone: ghost text is cleared from
+            // `custom_attempted_completion` instead, so Readline's `rl_last_func` checks
+            // (second Tab lists matches, `menu-complete` cycles) keep seeing the real
+            // completion command.
+            for map in [emacs_map, vi_map] {
                 bind_and_record(&mut st, map, b"\x1b[C\0", accept_or_right_arrow);
                 bind_and_record(&mut st, map, b"\x1bOC\0", accept_or_right_arrow);
                 bind_and_record(&mut st, map, b"\x1b[F\0", accept_or_end_of_line);
@@ -1059,9 +1097,6 @@ pub fn enable() {
                 bind_and_record(&mut st, map, b"\x1b[3C\0", accept_word_or_alt_right);
                 bind_and_record(&mut st, map, b"\r\0", clear_and_newline);
                 bind_and_record(&mut st, map, b"\n\0", clear_and_newline);
-                if has_tab {
-                    bind_and_record(&mut st, map, b"\t\0", clear_and_tab);
-                }
             }
 
             // Emacs-only shortcuts (`Ctrl+F`, `Alt+f`, and double-ESC arrow `\e\e[C`).
@@ -1100,6 +1135,10 @@ pub fn disable() {
             rl_pre_input_hook = st.orig_pre_input.take();
             rl_prep_term_function = st.orig_prep.take();
             rl_deprep_term_function = st.orig_deprep.take();
+            let orig_completion = st.orig_attempted_completion.take();
+            if is_custom_attempted_completion(rl_attempted_completion_function) {
+                rl_attempted_completion_function = orig_completion;
+            }
 
             for saved in st.saved_bindings.drain(..).rev() {
                 rl_bind_keyseq_in_map(
