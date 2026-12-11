@@ -584,6 +584,43 @@ def test_completion_keys_keep_readline_semantics(so_path: str) -> None:
         print(f"[PASS] menu-complete bound {order} loading cycles through matches")
 
 
+def test_inputrc_bindings_do_not_override_accept_keys(so_path: str) -> None:
+    """Readline reads the init file on the first prompt, after ~/.bashrc has loaded us.
+
+    Bindings for the accept keys there (Debian's /etc/inputrc binds `\\e\\e[C`) must not
+    replace our handlers; they become the fallbacks instead.
+    """
+    irc_fd, irc_path = tempfile.mkstemp(prefix="bash_autosuggest_inputrc_")
+    with os.fdopen(irc_fd, "w", encoding="utf-8") as f:
+        f.write('"\\e[C": forward-char\n"\\e\\e[C": forward-word\n')
+    rc_fd, rc_path = tempfile.mkstemp(prefix="bash_autosuggest_rc_")
+    with os.fdopen(rc_fd, "w", encoding="utf-8") as f:
+        f.write(f"enable -f {so_path} bash_autosuggest && bash_autosuggest\n")
+    try:
+        for key, expected, label in (
+            (b"\x1b[C", b"status --short", "Right Arrow accepts the suggestion"),
+            (b"\x1b\x1b[C", b"status", "ESC ESC Right accepts one word"),
+        ):
+            pid, fd, hist_path = spawn_bash(
+                so_path, ["echo status --short"], cols=120, rcfile=rc_path, inputrc=irc_path
+            )
+            try:
+                os.write(fd, b"echo st")
+                read_until_idle(fd, idle=0.2)
+                os.write(fd, key)
+                read_until_idle(fd, idle=0.2)
+                os.write(fd, b"\r")
+                out, _ = read_until_idle(fd, idle=0.3)
+                lines = strip_ansi(out).replace(b"\r", b"").split(b"\n")
+                assert expected in lines, f"{label} failed with inputrc bindings: {out!r}"
+            finally:
+                cleanup(pid, fd, hist_path)
+        print("[PASS] ~/.inputrc bindings for accept keys do not override autosuggest")
+    finally:
+        os.unlink(irc_path)
+        os.unlink(rc_path)
+
+
 def test_10k_history_stress(so_path: str) -> None:
     history = ["agy target-at-very-beginning"] + [f"cmd_{i} --arg={i}" for i in range(10_000)]
     pid, fd, hist_path = spawn_bash(so_path, history, cols=80)
@@ -633,6 +670,7 @@ def main() -> int:
     test_sigwinch_resize_clears_prompt(so_path)
     test_loaded_from_bashrc_keeps_terminal_capabilities(so_path)
     test_completion_keys_keep_readline_semantics(so_path)
+    test_inputrc_bindings_do_not_override_accept_keys(so_path)
     test_10k_history_stress(so_path)
     print("All PTY E2E tests passed!")
     return 0

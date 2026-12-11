@@ -204,6 +204,7 @@ struct HookState {
     emacs_fallbacks: KeymapFallbacks,
     vi_fallbacks: KeymapFallbacks,
     saved_bindings: Vec<SavedBinding>,
+    bindings_installed: bool,
 }
 
 impl HookState {
@@ -228,6 +229,7 @@ impl HookState {
             emacs_fallbacks: KeymapFallbacks::empty(),
             vi_fallbacks: KeymapFallbacks::empty(),
             saved_bindings: Vec::new(),
+            bindings_installed: false,
         }
     }
 
@@ -656,6 +658,13 @@ unsafe extern "C" fn custom_prep_terminal(meta_flag: c_int) {
         }
         if enabled {
             rl_redisplay_function = Some(custom_redisplay);
+            STATE.with(|cell| {
+                if let Ok(mut st) = cell.try_borrow_mut()
+                    && !st.bindings_installed
+                {
+                    install_bindings(&mut st);
+                }
+            });
             // Bash installs its completion function lazily on the first `readline()` call and
             // reinstalls it after signals (`bashline_reset`), and `read -e` swaps it out, so the
             // completion hook is (re)captured for every editing session rather than once.
@@ -1003,6 +1012,50 @@ unsafe fn capture_fallbacks(keymap: Keymap) -> KeymapFallbacks {
     }
 }
 
+/// Capture the current bindings of the keys we wrap and bind our handlers over them.
+///
+/// Runs from [`custom_prep_terminal`] on the first editing session after enabling, i.e. after
+/// `rl_initialize()` has read `~/.inputrc` / `/etc/inputrc`. Binding earlier (while `~/.bashrc`
+/// loads us) would let the init file overwrite our handlers, and the user's own bindings for
+/// these keys would never become the fallbacks.
+///
+/// # Safety
+/// Must be called on Bash's main thread while Readline is initialized.
+unsafe fn install_bindings(st: &mut HookState) {
+    // SAFETY: Readline keymaps and binding APIs are used on Bash's main thread.
+    unsafe {
+        let emacs_map: Keymap = &raw mut emacs_standard_keymap;
+        let vi_map: Keymap = &raw mut vi_insertion_keymap;
+
+        st.emacs_fallbacks = capture_fallbacks(emacs_map);
+        st.vi_fallbacks = capture_fallbacks(vi_map);
+
+        // Shared arrow / End / Enter bindings for both emacs and vi-insert keymaps.
+        // Completion keys are deliberately left alone: ghost text is cleared from
+        // `custom_attempted_completion` instead, so Readline's `rl_last_func` checks
+        // (second Tab lists matches, `menu-complete` cycles) keep seeing the real
+        // completion command.
+        for map in [emacs_map, vi_map] {
+            bind_and_record(st, map, b"\x1b[C\0", accept_or_right_arrow);
+            bind_and_record(st, map, b"\x1bOC\0", accept_or_right_arrow);
+            bind_and_record(st, map, b"\x1b[F\0", accept_or_end_of_line);
+            bind_and_record(st, map, b"\x1bOF\0", accept_or_end_of_line);
+            bind_and_record(st, map, b"\x1b[1;3C\0", accept_word_or_alt_right);
+            bind_and_record(st, map, b"\x1b[3C\0", accept_word_or_alt_right);
+            bind_and_record(st, map, b"\r\0", clear_and_newline);
+            bind_and_record(st, map, b"\n\0", clear_and_newline);
+        }
+
+        // Emacs-only shortcuts (`Ctrl+F`, `Alt+f`, and double-ESC arrow `\e\e[C`).
+        // `\e\e[C` is intentionally excluded from `vi_insertion_keymap` so pressing ESC
+        // in Vi insert mode never stalls on an ESC-ESC sub-keymap.
+        bind_and_record(st, emacs_map, b"\x06\0", accept_or_ctrl_f);
+        bind_and_record(st, emacs_map, b"\x1bf\0", accept_word_or_alt_f);
+        bind_and_record(st, emacs_map, b"\x1b\x1b[C\0", accept_word_or_alt_right);
+    }
+    st.bindings_installed = true;
+}
+
 /// Enable autosuggest hooks and keybindings (idempotent; no-op on `TERM=dumb`).
 pub fn enable() {
     let term = shell_env("TERM");
@@ -1076,40 +1129,6 @@ pub fn enable() {
                 other => other,
             };
             rl_pre_input_hook = Some(custom_pre_input_hook);
-
-            let emacs_map: Keymap = &raw mut emacs_standard_keymap;
-            let vi_map: Keymap = &raw mut vi_insertion_keymap;
-
-            st.emacs_fallbacks = capture_fallbacks(emacs_map);
-            st.vi_fallbacks = capture_fallbacks(vi_map);
-
-            // Shared arrow / End / Enter bindings for both emacs and vi-insert keymaps.
-            // Completion keys are deliberately left alone: ghost text is cleared from
-            // `custom_attempted_completion` instead, so Readline's `rl_last_func` checks
-            // (second Tab lists matches, `menu-complete` cycles) keep seeing the real
-            // completion command.
-            for map in [emacs_map, vi_map] {
-                bind_and_record(&mut st, map, b"\x1b[C\0", accept_or_right_arrow);
-                bind_and_record(&mut st, map, b"\x1bOC\0", accept_or_right_arrow);
-                bind_and_record(&mut st, map, b"\x1b[F\0", accept_or_end_of_line);
-                bind_and_record(&mut st, map, b"\x1bOF\0", accept_or_end_of_line);
-                bind_and_record(&mut st, map, b"\x1b[1;3C\0", accept_word_or_alt_right);
-                bind_and_record(&mut st, map, b"\x1b[3C\0", accept_word_or_alt_right);
-                bind_and_record(&mut st, map, b"\r\0", clear_and_newline);
-                bind_and_record(&mut st, map, b"\n\0", clear_and_newline);
-            }
-
-            // Emacs-only shortcuts (`Ctrl+F`, `Alt+f`, and double-ESC arrow `\e\e[C`).
-            // `\e\e[C` is intentionally excluded from `vi_insertion_keymap` so pressing ESC
-            // in Vi insert mode never stalls on an ESC-ESC sub-keymap.
-            bind_and_record(&mut st, emacs_map, b"\x06\0", accept_or_ctrl_f);
-            bind_and_record(&mut st, emacs_map, b"\x1bf\0", accept_word_or_alt_f);
-            bind_and_record(
-                &mut st,
-                emacs_map,
-                b"\x1b\x1b[C\0",
-                accept_word_or_alt_right,
-            );
         }
 
         st.enabled = true;
@@ -1140,6 +1159,7 @@ pub fn disable() {
                 rl_attempted_completion_function = orig_completion;
             }
 
+            st.bindings_installed = false;
             for saved in st.saved_bindings.drain(..).rev() {
                 rl_bind_keyseq_in_map(
                     saved.seq.as_ptr().cast::<c_char>(),
