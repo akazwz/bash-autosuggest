@@ -57,7 +57,9 @@ loads_builtin() {
     grep -Eq '^[^#]*enable[[:space:]]+(-[a-zA-Z]+[[:space:]]+)*-f[[:space:]].*bash_autosuggest' "$1"
 }
 
-# Remove the managed block (between MARK_START and MARK_END) from a file, if present.
+# Remove the managed block (between MARK_START and MARK_END) from a file, if present,
+# together with the single blank separator line the installer writes right before it, so an
+# install/uninstall cycle leaves the file exactly as it was.
 remove_managed_block() {
     file="$1"
     if [ ! -f "$file" ] || ! grep -Fq "$MARK_START" "$file"; then
@@ -65,9 +67,12 @@ remove_managed_block() {
     fi
     tmp_rc="$(mktemp)"
     awk -v start="$MARK_START" -v end="$MARK_END" '
-        $0 == start { skip = 1; next }
-        $0 == end { skip = 0; next }
-        !skip { print }
+        skip { if ($0 == end) skip = 0; next }
+        $0 == start { skip = 1; held = 0; next }
+        held { print ""; held = 0 }
+        $0 == "" { held = 1; next }
+        { print }
+        END { if (held) print "" }
     ' "$file" > "$tmp_rc"
     # Preserve symlinks and file permissions by writing back into existing file.
     cat "$tmp_rc" > "$file"
