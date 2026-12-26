@@ -7,38 +7,33 @@ on:
 
 jobs:
   check:
-    name: Build, Lint & E2E (Debian 13 / rust:1.100.0-trixie)
+    name: Build, Lint & E2E (Debian 13)
     runs-on: ubuntu-24.04
     container:
-      image: rust:1.100.0-trixie
+      image: buildpack-deps:trixie
     steps:
       - uses: actions/checkout@v7.0.1
 
-      - name: Ensure rustfmt, clippy, and python3 are available
+      - name: Install the Rust toolchain pinned in mise.toml
+        uses: jdx/mise-action@v5.7.0
+
+      - name: Ensure Python 3 is available
         run: |
-          rustup component add rustfmt clippy
           if ! command -v python3 >/dev/null 2>&1; then
             apt-get update && apt-get install -y --no-install-recommends python3
           fi
 
       - name: Format check
-        run: cargo fmt --all -- --check
+        run: mise run fmt-check
 
       - name: Clippy
-        env:
-          CARGO_BUILD_WARNINGS: deny
-        run: cargo clippy --all-targets
+        run: mise run lint
 
       - name: Unit tests
-        run: cargo test
+        run: mise run test
 
-      - name: Build release shared library
-        run: cargo build --release
-
-      - name: Live Bash PTY E2E tests
-        run: |
-          bash --version | head -n 1
-          python3 tests/pty_e2e.py target/release/libbash_autosuggest.so
+      - name: Build release library and run live Bash PTY E2E tests
+        run: mise run e2e
 
       - name: Upload built .so for cross-distro E2E matrix
         uses: actions/upload-artifact@v7.0.2
@@ -52,28 +47,22 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
 
-      - name: Install Rust 1.100.0 and Homebrew Bash
+      - name: Install the Rust toolchain pinned in mise.toml
+        uses: jdx/mise-action@v5.7.0
+
+      - name: Install Homebrew Bash
         run: |
-          rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
-          rustup default 1.100.0
           brew install bash
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
 
       - name: Clippy
-        env:
-          CARGO_BUILD_WARNINGS: deny
-        run: cargo clippy --all-targets
+        run: mise run lint
 
       - name: Unit tests
-        run: cargo test
+        run: mise run test
 
-      - name: Build release shared library
-        run: cargo build --release
-
-      - name: Live Bash PTY E2E tests
-        run: |
-          BASH5="$(brew --prefix)/bin/bash"
-          "$BASH5" --version | head -n 1
-          python3 tests/pty_e2e.py --bash "$BASH5" target/release/libbash_autosuggest.dylib
+      - name: Build release library and run live Bash PTY E2E tests
+        run: mise run e2e
 
   nix:
     name: Nix flake (${{ matrix.runner }})

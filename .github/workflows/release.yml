@@ -11,10 +11,10 @@ permissions:
 
 jobs:
   build:
-    name: Build ${{ matrix.arch }} (Debian 13 / rust:1.100.0-trixie)
+    name: Build ${{ matrix.arch }} (Debian 13)
     runs-on: ${{ matrix.runner }}
     container:
-      image: rust:1.100.0-trixie
+      image: buildpack-deps:trixie
     strategy:
       fail-fast: false
       matrix:
@@ -28,22 +28,23 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
 
-      - name: Ensure rustfmt, clippy, and python3 are available
+      - name: Install the Rust toolchain pinned in mise.toml
+        uses: jdx/mise-action@v5.7.0
+        with:
+          cache: false
+
+      - name: Ensure Python 3 is available
         run: |
-          rustup component add rustfmt clippy
           if ! command -v python3 >/dev/null 2>&1; then
             apt-get update && apt-get install -y --no-install-recommends python3
           fi
 
       - name: Run checks, release build, and E2E tests
-        env:
-          CARGO_BUILD_WARNINGS: deny
         run: |
-          cargo fmt --all -- --check
-          cargo clippy --all-targets
-          cargo test
-          cargo build --release
-          python3 tests/pty_e2e.py target/release/libbash_autosuggest.so
+          mise run fmt-check
+          mise run lint
+          mise run test
+          mise run e2e
 
       - name: Package raw .so and .deb
         run: |
@@ -86,20 +87,21 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
 
-      - name: Install Rust 1.100.0 and Homebrew Bash
+      - name: Install the Rust toolchain pinned in mise.toml
+        uses: jdx/mise-action@v5.7.0
+        with:
+          cache: false
+
+      - name: Install Homebrew Bash
         run: |
-          rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
-          rustup default 1.100.0
           brew install bash
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
 
       - name: Run checks, release build, and E2E tests
-        env:
-          CARGO_BUILD_WARNINGS: deny
         run: |
-          cargo clippy --all-targets
-          cargo test
-          cargo build --release
-          python3 tests/pty_e2e.py --bash "$(brew --prefix)/bin/bash" target/release/libbash_autosuggest.dylib
+          mise run lint
+          mise run test
+          mise run e2e
 
       - name: Package raw library
         run: |
