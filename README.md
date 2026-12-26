@@ -172,7 +172,28 @@ if [[ $- == *i* && ${BASH_VERSINFO[0]} -ge 5 && -f /usr/lib/bash/bash_autosugges
 fi
 ```
 
-### 4. Build from source (zero crates, < 1 s compile)
+### 4. Nix (NixOS / Home Manager)
+
+Add the flake input (Linux `x86_64` / `aarch64`, macOS Apple Silicon):
+
+```nix
+inputs.bash-autosuggest.url = "github:akazwz/bash-autosuggest";
+```
+
+Then import one of the modules, which builds the plugin and loads it in interactive Bash sessions:
+
+```nix
+# NixOS configuration
+imports = [ inputs.bash-autosuggest.nixosModules.default ];
+
+# or Home Manager configuration
+imports = [ inputs.bash-autosuggest.homeManagerModules.default ];
+programs.bash.enable = true;
+```
+
+Pass `inputs` to your modules via `specialArgs` (NixOS) or `extraSpecialArgs` (Home Manager). To build only the library, run `nix build github:akazwz/bash-autosuggest`.
+
+### 5. Build from source (zero crates, < 1 s compile)
 
 Requires Rust 1.100+ (managed via `mise` or `rustup`):
 
