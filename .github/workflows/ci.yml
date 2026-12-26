@@ -75,6 +75,24 @@ jobs:
           "$BASH5" --version | head -n 1
           python3 tests/pty_e2e.py --bash "$BASH5" target/release/libbash_autosuggest.dylib
 
+  nix:
+    name: Nix flake (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+          - macos-26
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: cachix/install-nix-action@v32.1.1
+
+      - name: Build package and run PTY E2E tests
+        run: nix flake check -L
+
   compat-matrix:
     name: Cross-distro E2E (${{ matrix.image }})
     needs: check
