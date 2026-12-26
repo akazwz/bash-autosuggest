@@ -2,7 +2,7 @@
 name = "bash-autosuggest"
 version = "0.3.2"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 publish = false
 description = "Native GNU Readline history autosuggestions and real-time syntax highlighting for Bash via a loadable builtin"
 

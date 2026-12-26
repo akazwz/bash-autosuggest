@@ -2,6 +2,7 @@
 //! Enforced `#[forbid(unsafe_code)]` at the module boundary in `lib.rs`.
 
 use std::collections::HashMap;
+use std::fmt::NumBuffer;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -264,12 +265,9 @@ fn reserved_word_starts_command(word: &str) -> bool {
 }
 
 /// Precommand wrappers whose following command argument should also be highlighted as a command.
-fn is_precommand(word: &str) -> bool {
-    matches!(
-        word,
-        "sudo" | "doas" | "env" | "command" | "builtin" | "exec" | "nohup" | "nice" | "strace"
-    )
-}
+const PRECOMMANDS: [&str; 9] = [
+    "sudo", "doas", "env", "command", "builtin", "exec", "nohup", "nice", "strace",
+];
 
 /// `sudo`/`doas`/`nice`/`env` short flags that consume the immediately following argument.
 fn precommand_flag_takes_arg(precmd: &str, flag: &str) -> bool {
@@ -791,10 +789,9 @@ fn emit_command_word(
         TokenKind::InvalidCommand
     };
     push_span(spans, start, start + word.len(), kind);
-    if valid && is_precommand(word) {
-        Position::Precommand(static_precommand_name(word))
-    } else {
-        Position::Argument
+    match PRECOMMANDS.into_iter().find(|&name| name == word) {
+        Some(name) if valid => Position::Precommand(name),
+        _ => Position::Argument,
     }
 }
 
@@ -853,21 +850,6 @@ fn scan_function_parens(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
     }
     let close = skip_blanks(open + 1);
     (bytes.get(close) == Some(&b')')).then_some((open, close + 1))
-}
-
-fn static_precommand_name(word: &str) -> &'static str {
-    match word {
-        "sudo" => "sudo",
-        "doas" => "doas",
-        "env" => "env",
-        "command" => "command",
-        "builtin" => "builtin",
-        "exec" => "exec",
-        "nohup" => "nohup",
-        "nice" => "nice",
-        "strace" => "strace",
-        _ => "",
-    }
 }
 
 fn push_span(spans: &mut Vec<Span>, start: usize, end: usize, kind: TokenKind) {
@@ -1222,9 +1204,7 @@ pub fn emit_move_to_line_start(plan: RepaintPlan, out: &mut Vec<u8>) {
     match plan {
         RepaintPlan::SingleRow { back_cols } => {
             if back_cols > 0 {
-                out.extend_from_slice(b"\x1b[");
-                push_usize_ascii(back_cols, out);
-                out.push(b'D');
+                push_csi(back_cols, b'D', out);
             }
         }
         RepaintPlan::Wrapped {
@@ -1232,29 +1212,18 @@ pub fn emit_move_to_line_start(plan: RepaintPlan, out: &mut Vec<u8>) {
             prompt_col,
         } => {
             if cursor_row > 0 {
-                out.extend_from_slice(b"\x1b[");
-                push_usize_ascii(cursor_row, out);
-                out.push(b'A');
+                push_csi(cursor_row, b'A', out);
             }
-            out.extend_from_slice(b"\x1b[");
-            push_usize_ascii(prompt_col + 1, out);
-            out.push(b'G');
+            push_csi(prompt_col + 1, b'G', out);
         }
     }
 }
 
-fn push_usize_ascii(mut n: usize, out: &mut Vec<u8>) {
-    let mut buf = [0u8; 20];
-    let mut idx = buf.len();
-    loop {
-        idx -= 1;
-        buf[idx] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    out.extend_from_slice(&buf[idx..]);
+/// Append CSI sequence `ESC [ <n> <command>` without allocating.
+fn push_csi(n: usize, command: u8, out: &mut Vec<u8>) {
+    out.extend_from_slice(b"\x1b[");
+    out.extend_from_slice(n.format_into(&mut NumBuffer::new()).as_bytes());
+    out.push(command);
 }
 
 #[cfg(test)]

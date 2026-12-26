@@ -473,12 +473,7 @@ unsafe extern "C" fn custom_redisplay() {
             let point = rl_point.max(0) as usize;
             let up_rows = with_display_prompt_bytes(|prompt_bytes| {
                 with_current_line(|line| {
-                    let prefix_end = point.min(line.len());
-                    let prefix = if line.is_char_boundary(prefix_end) {
-                        &line[..prefix_end]
-                    } else {
-                        line
-                    };
+                    let prefix = &line[..line.floor_char_boundary(point)];
                     cursor_rows_from_prompt_start(prompt_bytes, prefix, cols as usize)
                 })
                 .unwrap_or_else(|| cursor_rows_from_prompt_start(prompt_bytes, "", cols as usize))

@@ -43,12 +43,8 @@ where
 }
 
 fn trim_end_ascii_blank(mut bytes: &[u8]) -> &[u8] {
-    while let Some(&last) = bytes.last() {
-        if last == b' ' || last == b'\t' {
-            bytes = &bytes[..bytes.len() - 1];
-        } else {
-            break;
-        }
+    while let [rest @ .., b' ' | b'\t'] = bytes {
+        bytes = rest;
     }
     bytes
 }
@@ -243,19 +239,19 @@ fn advance_row_col(row: &mut usize, col: &mut usize, width: usize, screen_cols: 
     }
 }
 
+/// The part of `bytes` after its final newline.
+fn last_line(bytes: &[u8]) -> &[u8] {
+    bytes.rsplit(|&b| b == b'\n').next().unwrap_or(bytes)
+}
+
 /// Compute the display column (`0..screen_cols`) at the end of the final line of `prompt_bytes`.
 pub fn measure_prompt_last_line_col(prompt_bytes: &[u8], screen_cols: usize) -> usize {
     if screen_cols == 0 {
         return 0;
     }
 
-    let last_prompt_line = match prompt_bytes.iter().rposition(|&b| b == b'\n') {
-        Some(pos) => &prompt_bytes[pos + 1..],
-        None => prompt_bytes,
-    };
-
     let mut col = 0usize;
-    measure_prompt_line(last_prompt_line, screen_cols, &mut col);
+    measure_prompt_line(last_line(prompt_bytes), screen_cols, &mut col);
     if col >= screen_cols { 0 } else { col }
 }
 
@@ -271,13 +267,8 @@ pub fn remaining_line_columns(prompt_bytes: &[u8], line: &str, screen_cols: usiz
         return 0;
     }
 
-    let last_prompt_line = match prompt_bytes.iter().rposition(|&b| b == b'\n') {
-        Some(pos) => &prompt_bytes[pos + 1..],
-        None => prompt_bytes,
-    };
-
     let mut col = 0usize;
-    measure_prompt_line(last_prompt_line, screen_cols, &mut col);
+    measure_prompt_line(last_line(prompt_bytes), screen_cols, &mut col);
 
     for ch in line.chars() {
         match ch {

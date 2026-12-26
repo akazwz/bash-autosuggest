@@ -68,16 +68,12 @@ pub type RlHookFunc = unsafe extern "C" fn() -> c_int;
 pub type RlIntVoidFunc = unsafe extern "C" fn() -> c_int;
 
 /// `RTLD_DEFAULT` pseudo-handle from `<dlfcn.h>`: searches every loaded image in load order.
-///
-/// glibc defines it as `(void *) 0`.
-#[cfg(target_os = "linux")]
-pub const RTLD_DEFAULT: *mut c_void = std::ptr::null_mut();
-
-/// `RTLD_DEFAULT` pseudo-handle from `<dlfcn.h>`: searches every loaded image in load order.
-///
-/// Apple's dyld defines it as `(void *) -2`; a null handle is not a valid search scope there.
-#[cfg(target_os = "macos")]
-pub const RTLD_DEFAULT: *mut c_void = -2_isize as *mut c_void;
+pub const RTLD_DEFAULT: *mut c_void = std::cfg_select! {
+    // glibc: `(void *) 0`.
+    target_os = "linux" => std::ptr::null_mut(),
+    // Apple's dyld: `(void *) -2`; a null handle is not a valid search scope there.
+    target_os = "macos" => -2_isize as *mut c_void,
+};
 
 /// Bash `WORD_DESC` from `command.h`.
 #[repr(C)]

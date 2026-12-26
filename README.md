@@ -195,7 +195,7 @@ Pass `inputs` to your modules via `specialArgs` (NixOS) or `extraSpecialArgs` (H
 
 ### 5. Build from source (zero crates, < 1 s compile)
 
-Requires Rust 1.100+ (managed via `mise` or `rustup`):
+Requires Rust 1.101+ (managed via `mise` or `rustup`):
 
 ```bash
 git clone https://github.com/akazwz/bash-autosuggest.git
