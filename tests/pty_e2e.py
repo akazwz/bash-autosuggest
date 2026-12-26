@@ -388,6 +388,17 @@ def test_syntax_highlighting(so_path: str) -> None:
             assert b"\x1b[32mruntime_path_cmd\x1b[0m" in out, (
                 f"Command from runtime-exported PATH not green: {out!r}"
             )
+            # A PATH directory created only later must be noticed at the next prompt.
+            late_dir = os.path.join(bin_dir, "late")
+            os.write(fd, f'\x05\x15PATH="$PATH:{late_dir}"\n'.encode())
+            read_until_idle(fd, idle=0.2)
+            os.mkdir(late_dir)
+            shutil.copy(exe, os.path.join(late_dir, "late_path_cmd"))
+            os.write(fd, b"\nlate_path_cmd")
+            out, _ = read_until_idle(fd, idle=0.2)
+            assert b"\x1b[32mlate_path_cmd\x1b[0m" in out, (
+                f"Command in a PATH directory created later not green: {out!r}"
+            )
         print("[PASS] Syntax highlighting: honours PATH exported inside the session")
 
         # Clear line.

@@ -138,6 +138,8 @@ impl PathExecCache {
         for dir_str in self.path_env.split(':').filter(|s| !s.is_empty()) {
             let dir = PathBuf::from(dir_str);
             let Ok(meta) = fs::metadata(&dir) else {
+                // Keep missing directories: gaining an `mtime` once created invalidates the cache.
+                self.dirs.push((dir, None));
                 continue;
             };
             if !meta.is_dir() {
@@ -283,7 +285,8 @@ fn precommand_flag_takes_arg(precmd: &str, flag: &str) -> bool {
     }
 }
 
-/// Returns `true` if `word` has valid `NAME=...` or `NAME+=...` Bash assignment syntax.
+/// Index of the `=` / `+=` if `word` is a `NAME=...`, `NAME+=...` or `NAME[SUBSCRIPT]=...`
+/// Bash assignment.
 fn split_assignment(word: &str) -> Option<usize> {
     let bytes = word.as_bytes();
     let first = *bytes.first()?;
@@ -298,6 +301,11 @@ fn split_assignment(word: &str) -> Option<usize> {
         }
         if b == b'+' && i + 1 < bytes.len() && bytes[i + 1] == b'=' {
             return Some(i);
+        }
+        if b == b'[' {
+            let close = i + bytes[i..].iter().position(|&b| b == b']')?;
+            let rest = &bytes[close + 1..];
+            return (rest.starts_with(b"=") || rest.starts_with(b"+=")).then_some(close + 1);
         }
         if !(b.is_ascii_alphanumeric() || b == b'_') {
             return None;
@@ -328,6 +336,94 @@ enum Position {
     PrecommandFlagArg(&'static str),
     RedirectTarget,
     Argument,
+    /// Name following the `function` keyword.
+    FunctionName,
+    /// Subject word of `case WORD in`.
+    CaseSubject,
+    /// Expecting the `in` of `case WORD in`.
+    CaseIn,
+    /// Pattern list of a `case` clause, up to its closing `)`.
+    CasePattern,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameKind {
+    /// `( ... )` subshell or `<( ... )` process substitution.
+    Group,
+    /// `$( ... )`, which may have more of the same word attached after it.
+    Substitution,
+    /// `name=( ... )`.
+    Array,
+    /// `[[ ... ]]`.
+    Test,
+    /// `case ... esac`.
+    Case,
+}
+
+/// An open construct and the position that applies again once it closes.
+#[derive(Clone, Copy)]
+struct Frame {
+    kind: FrameKind,
+    resume: Position,
+}
+
+const MAX_NESTING: usize = 32;
+
+/// Allocation-free stack of open constructs. Levels beyond `MAX_NESTING` are counted so closers
+/// stay balanced, and read back as plain groups.
+struct Nesting {
+    frames: [Frame; MAX_NESTING],
+    len: usize,
+}
+
+impl Nesting {
+    const PLAIN: Frame = Frame {
+        kind: FrameKind::Group,
+        resume: Position::Argument,
+    };
+
+    const fn new() -> Self {
+        Self {
+            frames: [Self::PLAIN; MAX_NESTING],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, kind: FrameKind, resume: Position) {
+        if let Some(slot) = self.frames.get_mut(self.len) {
+            *slot = Frame { kind, resume };
+        }
+        self.len += 1;
+    }
+
+    fn top(&self) -> Option<Frame> {
+        let idx = self.len.checked_sub(1)?;
+        Some(self.frames.get(idx).copied().unwrap_or(Self::PLAIN))
+    }
+
+    fn pop(&mut self) -> Option<Frame> {
+        let frame = self.top()?;
+        self.len -= 1;
+        Some(frame)
+    }
+
+    fn top_is(&self, kind: FrameKind) -> bool {
+        self.top().is_some_and(|frame| frame.kind == kind)
+    }
+
+    fn pop_if(&mut self, kind: FrameKind) {
+        if self.top_is(kind) {
+            self.len -= 1;
+        }
+    }
+
+    /// Pop the construct closed by `)`, discarding unterminated `case` / `[[` inside it.
+    fn close_paren(&mut self) -> Option<Frame> {
+        while self.top_is(FrameKind::Case) || self.top_is(FrameKind::Test) {
+            self.len -= 1;
+        }
+        self.pop()
+    }
 }
 
 /// Tokenize and highlight a single-line Bash command into non-overlapping `spans`.
@@ -342,6 +438,9 @@ pub fn highlight_line(line: &str, resolver: &mut impl CommandResolver, spans: &m
     let len = bytes.len();
     let mut i = 0;
     let mut pos = Position::Command;
+    // Position restored once a redirection target has been consumed (`2>/dev/null cmd`).
+    let mut after_redirect = Position::Command;
+    let mut nesting = Nesting::new();
     let mut path_checks = 0usize;
 
     while i < len {
@@ -361,16 +460,109 @@ pub fn highlight_line(line: &str, resolver: &mut impl CommandResolver, spans: &m
             break;
         }
 
-        // 3. Control & grouping operators.
-        if let Some((op_len, next_pos)) = match_operator(bytes, i) {
-            push_span(spans, i, i + op_len, TokenKind::Operator);
-            i += op_len;
-            pos = next_pos;
+        // 3. Parentheses, whose meaning depends on what precedes and encloses them.
+        if bytes[i] == b'(' {
+            let prev = i.checked_sub(1).map(|p| bytes[p]);
+            let is_substitution = prev == Some(b'$');
+            let is_expansion = is_substitution || matches!(prev, Some(b'<' | b'>'));
+
+            if !is_expansion && (nesting.top_is(FrameKind::Test) || pos == Position::CasePattern) {
+                push_span(spans, i, i + 1, TokenKind::Operator);
+                i += 1;
+                continue;
+            }
+            if let Some((body_end, end)) = scan_arithmetic(bytes, i) {
+                push_span(spans, i, i + 2, TokenKind::Operator);
+                emit_word_subtokens(line, i + 2, body_end, TokenKind::Default, spans);
+                push_span(spans, body_end, end, TokenKind::Operator);
+                i = end;
+                if is_substitution {
+                    i = emit_attached_word(line, i, spans);
+                } else {
+                    pos = Position::Argument;
+                }
+                continue;
+            }
+
+            push_span(spans, i, i + 1, TokenKind::Operator);
+            i += 1;
+            if prev == Some(b'=') {
+                // Only an assignment word can end in `=` directly before `(`.
+                nesting.push(FrameKind::Array, pos);
+                pos = Position::Argument;
+                continue;
+            }
+            let kind = if is_substitution {
+                FrameKind::Substitution
+            } else {
+                FrameKind::Group
+            };
+            let resume = match pos {
+                _ if !is_expansion => Position::Argument,
+                Position::RedirectTarget => after_redirect,
+                other => other,
+            };
+            nesting.push(kind, resume);
+            pos = Position::Command;
+            continue;
+        }
+        if bytes[i] == b')' {
+            push_span(spans, i, i + 1, TokenKind::Operator);
+            i += 1;
+            if nesting.top_is(FrameKind::Test) {
+                continue;
+            }
+            if pos == Position::CasePattern {
+                pos = Position::Command;
+                continue;
+            }
+            match nesting.close_paren() {
+                Some(frame) => {
+                    pos = frame.resume;
+                    if frame.kind == FrameKind::Substitution {
+                        i = emit_attached_word(line, i, spans);
+                    }
+                }
+                // Unbalanced: a `case` pattern on a continuation line (`foo) cmd ;;`).
+                None => pos = Position::Command,
+            }
             continue;
         }
 
-        // 4. Optional numeric fd prefix directly before redirection (`2>&1`, `2>/dev/null`, `1>>log`).
-        if bytes[i].is_ascii_digit() {
+        // 4. Operators inside `[[ ... ]]` combine and compare operands; no command follows them.
+        if nesting.top_is(FrameKind::Test) {
+            let rest = &bytes[i..];
+            let op_len = if rest.starts_with(b"&&") || rest.starts_with(b"||") {
+                2
+            } else {
+                usize::from(matches!(rest[0], b'<' | b'>' | b'|'))
+            };
+            // `<(cmd)` is still a process substitution.
+            if op_len > 0 {
+                push_span(spans, i, i + op_len, TokenKind::Operator);
+                i += op_len;
+                continue;
+            }
+        }
+
+        // 5. Control operators.
+        if let Some(op_len) = match_operator(bytes, i) {
+            let op = &bytes[i..i + op_len];
+            push_span(spans, i, i + op_len, TokenKind::Operator);
+            i += op_len;
+            nesting.pop_if(FrameKind::Test);
+            pos = if op == b"|" && pos == Position::CasePattern
+                || nesting.top_is(FrameKind::Case) && matches!(op, b";;" | b";&" | b";;&")
+            {
+                Position::CasePattern
+            } else {
+                Position::Command
+            };
+            continue;
+        }
+
+        // 6. Optional numeric fd prefix directly before redirection (`2>&1`, `2>/dev/null`, `1>>log`).
+        if bytes[i].is_ascii_digit() && !nesting.top_is(FrameKind::Test) {
             let mut j = i;
             while j < len && bytes[j].is_ascii_digit() {
                 j += 1;
@@ -383,24 +575,26 @@ pub fn highlight_line(line: &str, resolver: &mut impl CommandResolver, spans: &m
                 push_span(spans, i, end, TokenKind::Operator);
                 i = end;
                 // Only expect a filename target if not already an fd duplication like `2>&1`.
-                if !is_fd_dup(&bytes[j..end]) {
+                if !is_fd_dup(&bytes[j..end]) && pos != Position::RedirectTarget {
+                    after_redirect = pos;
                     pos = Position::RedirectTarget;
                 }
                 continue;
             }
         }
 
-        // 5. Redirection operators (`>`, `>>`, `<`, `<<`, `<<<`, `&>`, `&>>`, `<>`, `>&`, `<&`).
+        // 7. Redirection operators (`>`, `>>`, `<`, `<<`, `<<<`, `&>`, `&>>`, `<>`, `>&`, `<&`).
         if let Some((redir_len, expects_target)) = match_redirection(bytes, i) {
             push_span(spans, i, i + redir_len, TokenKind::Operator);
             i += redir_len;
-            if expects_target {
+            if expects_target && pos != Position::RedirectTarget {
+                after_redirect = pos;
                 pos = Position::RedirectTarget;
             }
             continue;
         }
 
-        // 6. Regular shell word (may contain quotes, escapes, and `$VAR` expansions).
+        // 8. Regular shell word (may contain quotes, escapes, and `$VAR` expansions).
         let word_start = i;
         let word_end = scan_word_end(bytes, i);
         let word = &line[word_start..word_end];
@@ -411,10 +605,13 @@ pub fn highlight_line(line: &str, resolver: &mut impl CommandResolver, spans: &m
             .iter()
             .any(|&b| matches!(b, b'\'' | b'"' | b'$'));
 
-        // Handle `VAR=val` assignments in command / precommand position (`FOO=1 cmd`, `env A=2 cmd`).
-        if matches!(pos, Position::Command | Position::Precommand(_))
-            && let Some(eq_idx) = split_assignment(word)
-        {
+        // Handle `VAR=val` assignments in command / precommand position (`FOO=1 cmd`, `env A=2 cmd`)
+        // and array assignments passed to a declaration builtin (`local arr=(...)`).
+        let may_assign = matches!(pos, Position::Command | Position::Precommand(_))
+            || pos == Position::Argument
+                && word.ends_with('=')
+                && bytes.get(word_end) == Some(&b'(');
+        if may_assign && let Some(eq_idx) = split_assignment(word) {
             let name_end = word_start + eq_idx;
             let op_end = if bytes[name_end] == b'+' {
                 name_end + 2
@@ -426,7 +623,7 @@ pub fn highlight_line(line: &str, resolver: &mut impl CommandResolver, spans: &m
             if op_end < word_end {
                 emit_word_subtokens(line, op_end, word_end, TokenKind::Default, spans);
             }
-            // Stay in Command / Precommand position!
+            // Stay in the current position!
             continue;
         }
 
@@ -434,27 +631,32 @@ pub fn highlight_line(line: &str, resolver: &mut impl CommandResolver, spans: &m
             Position::Command => {
                 if !has_quotes_or_var && is_reserved_word(word) {
                     push_span(spans, word_start, word_end, TokenKind::ReservedWord);
-                    pos = if reserved_word_starts_command(word) {
-                        Position::Command
-                    } else {
-                        Position::Argument
+                    pos = match word {
+                        "function" => Position::FunctionName,
+                        "case" => {
+                            nesting.push(FrameKind::Case, Position::Argument);
+                            Position::CaseSubject
+                        }
+                        "esac" => {
+                            nesting.pop_if(FrameKind::Case);
+                            Position::Argument
+                        }
+                        "[[" => {
+                            nesting.push(FrameKind::Test, Position::Argument);
+                            Position::Argument
+                        }
+                        _ if reserved_word_starts_command(word) => Position::Command,
+                        _ => Position::Argument,
                     };
                 } else if has_quotes_or_var {
                     emit_word_subtokens(line, word_start, word_end, TokenKind::Default, spans);
                     pos = Position::Argument;
+                } else if let Some((open, end)) = scan_function_parens(bytes, word_end) {
+                    push_span(spans, word_start, open, TokenKind::Default);
+                    push_span(spans, open, end, TokenKind::Operator);
+                    i = end;
                 } else {
-                    let valid = resolver.command_exists(word);
-                    let kind = if valid {
-                        TokenKind::ValidCommand
-                    } else {
-                        TokenKind::InvalidCommand
-                    };
-                    push_span(spans, word_start, word_end, kind);
-                    pos = if valid && is_precommand(word) {
-                        Position::Precommand(static_precommand_name(word))
-                    } else {
-                        Position::Argument
-                    };
+                    pos = emit_command_word(word, word_start, resolver, spans);
                 }
             }
             Position::Precommand(precmd) => {
@@ -472,23 +674,42 @@ pub fn highlight_line(line: &str, resolver: &mut impl CommandResolver, spans: &m
                     emit_word_subtokens(line, word_start, word_end, TokenKind::Default, spans);
                     pos = Position::Argument;
                 } else {
-                    let valid = resolver.command_exists(word);
-                    let kind = if valid {
-                        TokenKind::ValidCommand
-                    } else {
-                        TokenKind::InvalidCommand
-                    };
-                    push_span(spans, word_start, word_end, kind);
-                    pos = if valid && is_precommand(word) {
-                        Position::Precommand(static_precommand_name(word))
-                    } else {
-                        Position::Argument
-                    };
+                    pos = emit_command_word(word, word_start, resolver, spans);
                 }
             }
             Position::PrecommandFlagArg(precmd) => {
                 emit_word_subtokens(line, word_start, word_end, TokenKind::Default, spans);
                 pos = Position::Precommand(precmd);
+            }
+            Position::FunctionName => {
+                push_span(spans, word_start, word_end, TokenKind::Default);
+                if let Some((open, end)) = scan_function_parens(bytes, word_end) {
+                    push_span(spans, word_end, open, TokenKind::Default);
+                    push_span(spans, open, end, TokenKind::Operator);
+                    i = end;
+                }
+                pos = Position::Command;
+            }
+            Position::CaseSubject => {
+                emit_word_subtokens(line, word_start, word_end, TokenKind::Default, spans);
+                pos = Position::CaseIn;
+            }
+            Position::CaseIn => {
+                if word == "in" {
+                    push_span(spans, word_start, word_end, TokenKind::ReservedWord);
+                    pos = Position::CasePattern;
+                } else {
+                    emit_word_subtokens(line, word_start, word_end, TokenKind::Default, spans);
+                }
+            }
+            Position::CasePattern => {
+                if word == "esac" {
+                    push_span(spans, word_start, word_end, TokenKind::ReservedWord);
+                    nesting.pop_if(FrameKind::Case);
+                    pos = Position::Argument;
+                } else {
+                    emit_word_subtokens(line, word_start, word_end, TokenKind::Default, spans);
+                }
             }
             Position::RedirectTarget => {
                 if has_quotes_or_var {
@@ -506,10 +727,13 @@ pub fn highlight_line(line: &str, resolver: &mut impl CommandResolver, spans: &m
                     };
                     push_span(spans, word_start, word_end, kind);
                 }
-                pos = Position::Argument;
+                pos = after_redirect;
             }
             Position::Argument => {
-                if has_quotes_or_var {
+                if word == "]]" && nesting.top_is(FrameKind::Test) {
+                    push_span(spans, word_start, word_end, TokenKind::ReservedWord);
+                    nesting.pop();
+                } else if has_quotes_or_var {
                     emit_word_subtokens(line, word_start, word_end, TokenKind::Default, spans);
                 } else if word.starts_with('-') && word.len() > 1 {
                     if let Some(eq) = word.find('=') {
@@ -553,6 +777,84 @@ pub fn highlight_line(line: &str, resolver: &mut impl CommandResolver, spans: &m
     }
 }
 
+/// Highlight `word` as a command name and return the position that follows it.
+fn emit_command_word(
+    word: &str,
+    start: usize,
+    resolver: &mut impl CommandResolver,
+    spans: &mut Vec<Span>,
+) -> Position {
+    let valid = resolver.command_exists(word);
+    let kind = if valid {
+        TokenKind::ValidCommand
+    } else {
+        TokenKind::InvalidCommand
+    };
+    push_span(spans, start, start + word.len(), kind);
+    if valid && is_precommand(word) {
+        Position::Precommand(static_precommand_name(word))
+    } else {
+        Position::Argument
+    }
+}
+
+/// Emit the rest of a word glued to a preceding `$(...)` / `$((...))` and return its end.
+fn emit_attached_word(line: &str, start: usize, spans: &mut Vec<Span>) -> usize {
+    let bytes = line.as_bytes();
+    let at_boundary = bytes.get(start).is_none_or(|&b| {
+        b.is_ascii_whitespace() || matches!(b, b'|' | b'&' | b';' | b'(' | b')' | b'<' | b'>')
+    });
+    if at_boundary {
+        return start;
+    }
+    let end = scan_word_end(bytes, start);
+    emit_word_subtokens(line, start, end, TokenKind::Default, spans);
+    end
+}
+
+/// If an arithmetic `((` opens at `start`, return `(body_end, end)` where `end` is past the
+/// closing `))`; both are the line length while it is still being typed. Returns `None` for
+/// nested subshells such as `((a); (b))`.
+fn scan_arithmetic(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+    if !bytes[start..].starts_with(b"((") {
+        return None;
+    }
+    let len = bytes.len();
+    let mut depth = 0usize;
+    for i in start + 2..len {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' if depth > 0 => depth -= 1,
+            b')' => {
+                return match bytes.get(i + 1) {
+                    Some(b')') => Some((i, i + 2)),
+                    Some(_) => None,
+                    None => Some((i, len)),
+                };
+            }
+            _ => {}
+        }
+    }
+    Some((len, len))
+}
+
+/// If a function definition's `()` follows at `start` (after optional blanks), return the
+/// byte range of the parentheses.
+fn scan_function_parens(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+    let skip_blanks = |mut i: usize| {
+        while bytes.get(i).is_some_and(|b| matches!(b, b' ' | b'\t')) {
+            i += 1;
+        }
+        i
+    };
+    let open = skip_blanks(start);
+    if bytes.get(open) != Some(&b'(') {
+        return None;
+    }
+    let close = skip_blanks(open + 1);
+    (bytes.get(close) == Some(&b')')).then_some((open, close + 1))
+}
+
 fn static_precommand_name(word: &str) -> &'static str {
     match word {
         "sudo" => "sudo",
@@ -582,25 +884,23 @@ fn push_span(spans: &mut Vec<Span>, start: usize, end: usize, kind: TokenKind) {
     spans.push(Span { start, end, kind });
 }
 
-fn match_operator(bytes: &[u8], i: usize) -> Option<(usize, Position)> {
+/// Length of the control operator at `i`, if any.
+fn match_operator(bytes: &[u8], i: usize) -> Option<usize> {
     let rest = &bytes[i..];
-    if rest.starts_with(b"&&")
-        || rest.starts_with(b"||")
-        || rest.starts_with(b"|&")
-        || rest.starts_with(b";;")
-        || rest.starts_with(b";&")
+    if rest.starts_with(b";;&") {
+        return Some(3);
+    }
+    if [b"&&", b"||", b"|&", b";;", b";&"]
+        .iter()
+        .any(|op| rest.starts_with(*op))
     {
-        return Some((2, Position::Command));
+        return Some(2);
     }
     if rest.starts_with(b"&>") {
         // Handled by redirection matcher.
         return None;
     }
-    match rest[0] {
-        b'|' | b';' | b'&' | b'(' => Some((1, Position::Command)),
-        b')' => Some((1, Position::Argument)),
-        _ => None,
-    }
+    matches!(rest[0], b'|' | b';' | b'&').then_some(1)
 }
 
 fn match_redirection(bytes: &[u8], i: usize) -> Option<(usize, bool)> {
@@ -1018,6 +1318,115 @@ mod tests {
         cache.refresh_if_needed();
         assert!(!cache.has_executable("sh"));
         assert!(!cache.check_path_exists("~/bin"));
+    }
+
+    #[test]
+    fn path_cache_notices_directories_created_after_startup() {
+        use std::sync::OnceLock;
+        static DIR: OnceLock<PathBuf> = OnceLock::new();
+        let dir = DIR.get_or_init(|| {
+            std::env::temp_dir().join(format!("bash_autosuggest_late_{}", std::process::id()))
+        });
+        fn shell(name: &str) -> Option<String> {
+            (name == "PATH").then(|| DIR.get().unwrap().to_str().unwrap().to_owned())
+        }
+
+        let mut cache = PathExecCache::new(shell);
+        cache.refresh_if_needed();
+        assert!(!cache.has_executable("late_cmd"));
+
+        fs::create_dir(dir).unwrap();
+        let exe = dir.join("late_cmd");
+        fs::write(&exe, "").unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        cache.refresh_if_needed();
+        let found = cache.has_executable("late_cmd");
+        fs::remove_dir_all(dir).unwrap();
+        assert!(found);
+    }
+
+    /// Words of `line` highlighted as valid / invalid commands.
+    fn commands(line: &str) -> (Vec<&str>, Vec<&str>) {
+        let mut r = MockResolver::new(&["ls", "cat", "echo", "date", "local", "sudo"], &[]);
+        let tokens = lex(line, &mut r);
+        assert_eq!(tokens.iter().map(|t| t.0).collect::<String>(), line);
+        let of = |kind| {
+            tokens
+                .iter()
+                .filter(|t| t.1 == kind)
+                .map(|t| t.0)
+                .collect::<Vec<_>>()
+        };
+        (of(TokenKind::ValidCommand), of(TokenKind::InvalidCommand))
+    }
+
+    #[test]
+    fn finds_commands_only_where_bash_runs_them() {
+        let none: &[&str] = &[];
+        for (line, valid, invalid) in [
+            // Arrays.
+            ("arr=(one two)", none, none),
+            ("arr+=(one $(date) two); ls", &["date", "ls"], none),
+            ("arr[0]=x ls", &["ls"], none),
+            ("local arr=(one two) other", &["local"], none),
+            // Arithmetic, including while it is still being typed.
+            ("echo $((foo+1)) bar", &["echo"], none),
+            ("((cnt++)) && ls", &["ls"], none),
+            ("(( (a+b)*c )); ls", &["ls"], none),
+            ("((cnt", none, none),
+            ("((cnt)", none, none),
+            ("for ((i=0;i<3;i++)); do ls; done", &["ls"], none),
+            ("((ls); (nope))", &["ls"], &["nope"]),
+            // Function definitions.
+            ("myfn() { ls; }", &["ls"], none),
+            ("myfn () { nope; }", none, &["nope"]),
+            ("function myfn { ls; }", &["ls"], none),
+            ("function myfn() { ls; }", &["ls"], none),
+            // `case`.
+            (
+                "case $x in a|b) ls ;; (c) nope ;& *) cat;; esac; ls",
+                &["ls", "cat", "ls"],
+                &["nope"],
+            ),
+            ("case $(date) in x) ls;; esac", &["date", "ls"], none),
+            ("*) ls ;;", &["ls"], &["*"]),
+            // `[[ ... ]]`.
+            ("[[ -f x && ( -d y || a < b ) ]] && ls", &["ls"], none),
+            ("if [[ $x =~ ^(a|b)$ ]]; then ls; fi", &["ls"], none),
+            ("[[ $(ls) == 2>1 ]]; nope", &["ls"], &["nope"]),
+            // Redirections before the command.
+            ("2>/dev/null ls", &["ls"], none),
+            (">out 2>err nope arg", none, &["nope"]),
+            ("sudo 2>/dev/null ls", &["sudo", "ls"], none),
+            ("ls > out arg", &["ls"], none),
+            ("cat < <(ls) arg", &["cat", "ls"], none),
+            // Substitutions and subshells.
+            ("x=$(date) ls", &["date", "ls"], none),
+            ("x=$(date)-foo ls", &["date", "ls"], none),
+            ("x=$(date)$(nope)z ls", &["date", "ls"], &["nope"]),
+            ("echo $(ls $(date) foo) bar", &["echo", "ls", "date"], none),
+            ("(ls foo) | cat", &["ls", "cat"], none),
+            ("nope foo", none, &["nope"]),
+        ] {
+            assert_eq!(
+                commands(line),
+                (valid.to_vec(), invalid.to_vec()),
+                "line: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn deep_or_unbalanced_nesting_never_loses_text() {
+        for line in [
+            "(".repeat(200),
+            ")".repeat(200),
+            format!("{}ls{}", "$(".repeat(100), ")".repeat(120)),
+            "case x in [[ ( esac ) ]] ;; ;;& (".to_owned(),
+            "[[ a ; ) (( ) [[ é=( ü".to_owned(),
+        ] {
+            commands(&line);
+        }
     }
 
     #[test]
