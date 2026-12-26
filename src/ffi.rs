@@ -175,7 +175,9 @@ unsafe extern "C" {
     pub static mut history_length: c_int;
     pub fn history_list() -> *mut *mut HistEntry;
 
-    // --- Bash loadable-builtin API (`variables.h`, `builtins/common.h`, `alias.h`) ---
+    // --- Bash loadable-builtin API (`variables.h`, `builtins/common.h`, `alias.h`, `execute_cmd.c`) ---
+    /// Depth of builtins currently executing (`execute_cmd.c`): zero at a command prompt.
+    pub static mut executing_builtin: c_int;
     pub fn get_string_value(name: *const c_char) -> *mut c_char;
     pub fn find_shell_builtin(name: *const c_char) -> Option<ShBuiltinFunc>;
     pub fn find_function(name: *const c_char) -> *mut c_void;

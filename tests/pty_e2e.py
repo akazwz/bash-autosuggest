@@ -621,6 +621,67 @@ def test_inputrc_bindings_do_not_override_accept_keys(so_path: str) -> None:
         os.unlink(rc_path)
 
 
+def test_read_e_is_left_alone(so_path: str) -> None:
+    """`read -e` input is data, not a command: no history suggestions and no highlighting."""
+    pid, fd, hist_path = spawn_bash(so_path, ["secretcmd --token abc"])
+    ghost = b"\x1b[38;5;242mretcmd --token abc"
+
+    def type_at_prompt(label: str) -> None:
+        os.write(fd, b"sec")
+        out, _ = read_until_idle(fd, idle=0.2)
+        assert ghost in out, f"no suggestion at the prompt {label}: {out!r}"
+        os.write(fd, b"\x05\x15")
+        read_until_idle(fd, idle=0.15)
+
+    try:
+        type_at_prompt("before read -e")
+        for command in ("read -e v", "eval 'read -e -p Name: v'", "f() { command read -e v; }; f"):
+            os.write(fd, f" {command}\n".encode())
+            read_until_idle(fd, idle=0.2)
+            os.write(fd, b"sec")
+            out, _ = read_until_idle(fd, idle=0.2)
+            assert b"token" not in out and b"\x1b[31m" not in out, (
+                f"{command!r} was suggested to or highlighted: {out!r}"
+            )
+            os.write(fd, b"\x1b[C\r")  # Right Arrow must not accept anything either.
+            read_until_idle(fd, idle=0.2)
+            os.write(fd, b' echo "<$v>"\n')
+            out, _ = read_until_idle(fd, idle=0.2)
+            assert b"\r<sec>\r\n" in out, f"{command!r} read the wrong value: {out!r}"
+            type_at_prompt(f"after {command!r}")
+
+        # Started from a `bind -x` command, i.e. nested inside a hooked prompt.
+        os.write(fd, b" bind -x '\"\\C-g\": read -e v'\n")
+        read_until_idle(fd, idle=0.2)
+        os.write(fd, b"\x07")
+        read_until_idle(fd, idle=0.2)
+        os.write(fd, b"sec")
+        out, _ = read_until_idle(fd, idle=0.2)
+        assert b"sec" in out and b"token" not in out, f"nested read -e got a suggestion: {out!r}"
+        os.write(fd, b"\r")
+        read_until_idle(fd, idle=0.2)
+        os.write(fd, b"\r")
+        read_until_idle(fd, idle=0.2)
+        type_at_prompt("after nested read -e")
+
+        # Builtins left through Ctrl+C, a timeout or an error must not keep suggestions off.
+        for command, keys in (
+            ("read -e v", b"se\x03"),
+            ("eval 'read -e v'", b"se\x03"),
+            ("read -e -t 0.1 v", b""),
+            ("eval 'echo ${nope:?unset}'", b""),
+            ("eval 'if'", b""),
+        ):
+            os.write(fd, f" {command}\n".encode())
+            read_until_idle(fd, idle=0.3)
+            os.write(fd, keys)
+            read_until_idle(fd, idle=0.3)
+            type_at_prompt(f"after aborted {command!r}")
+        print("[PASS] read -e gets no suggestions or highlighting; prompts keep both")
+    finally:
+        cleanup(pid, fd, hist_path)
+
+
 def test_10k_history_stress(so_path: str) -> None:
     history = ["agy target-at-very-beginning"] + [f"cmd_{i} --arg={i}" for i in range(10_000)]
     pid, fd, hist_path = spawn_bash(so_path, history, cols=80)
@@ -671,6 +732,7 @@ def main() -> int:
     test_loaded_from_bashrc_keeps_terminal_capabilities(so_path)
     test_completion_keys_keep_readline_semantics(so_path)
     test_inputrc_bindings_do_not_override_accept_keys(so_path)
+    test_read_e_is_left_alone(so_path)
     test_10k_history_stress(so_path)
     print("All PTY E2E tests passed!")
     return 0

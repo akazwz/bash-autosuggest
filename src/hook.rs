@@ -10,14 +10,15 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 
 use crate::ffi::{
     ISFUNC, Keymap, RL_STATE_SUPPRESS_MASK, RTLD_DEFAULT, RlCommandFunc, RlCompletionFunc,
-    RlHookFunc, RlIntVoidFunc, RlVintFunc, RlVoidFunc, dlsym, emacs_standard_keymap, fflush,
-    find_alias, find_function, find_shell_builtin, fwrite, get_string_value, history_length,
-    history_list, rl_attempted_completion_function, rl_bind_keyseq_in_map, rl_deprep_term_function,
-    rl_deprep_terminal, rl_display_prompt, rl_done, rl_end, rl_end_of_line, rl_forward_char,
-    rl_forward_word, rl_function_of_keyseq_len, rl_get_keymap, rl_get_screen_size, rl_insert_text,
-    rl_line_buffer, rl_newline, rl_outstream, rl_point, rl_pre_input_hook, rl_prep_term_function,
-    rl_prep_terminal, rl_prompt, rl_readline_state, rl_redisplay, rl_redisplay_function,
-    rl_variable_value, vi_insertion_keymap, vi_movement_keymap,
+    RlHookFunc, RlIntVoidFunc, RlVintFunc, RlVoidFunc, dlsym, emacs_standard_keymap,
+    executing_builtin, fflush, find_alias, find_function, find_shell_builtin, fwrite,
+    get_string_value, history_length, history_list, rl_attempted_completion_function,
+    rl_bind_keyseq_in_map, rl_deprep_term_function, rl_deprep_terminal, rl_display_prompt, rl_done,
+    rl_end, rl_end_of_line, rl_forward_char, rl_forward_word, rl_function_of_keyseq_len,
+    rl_get_keymap, rl_get_screen_size, rl_insert_text, rl_line_buffer, rl_newline, rl_outstream,
+    rl_point, rl_pre_input_hook, rl_prep_term_function, rl_prep_terminal, rl_prompt,
+    rl_readline_state, rl_redisplay, rl_redisplay_function, rl_variable_value, vi_insertion_keymap,
+    vi_movement_keymap,
 };
 use crate::highlight::{
     CommandResolver, MAX_HIGHLIGHT_LEN, PathExecCache, Span, compute_repaint_plan,
@@ -644,6 +645,10 @@ unsafe extern "C" fn custom_redisplay() {
 /// initializing the terminal and the deprep function whenever it releases it (line accepted,
 /// EOF, or a signal), so pairing the hook with prep/deprep guarantees terminal
 /// initialization never observes it.
+///
+/// `read -e` also edits through Readline, but its input is data for a script rather than a
+/// command: suggesting shell history there could leak or submit unrelated commands. Bash reads
+/// commands only while no builtin is executing, so sessions started by one stay unhooked.
 unsafe extern "C" fn custom_prep_terminal(meta_flag: c_int) {
     let (enabled, orig) = STATE.with(|cell| {
         cell.try_borrow()
@@ -656,7 +661,12 @@ unsafe extern "C" fn custom_prep_terminal(meta_flag: c_int) {
         if let Some(f) = orig {
             f(meta_flag);
         }
-        if enabled {
+        if enabled && executing_builtin != 0 {
+            // A `bind -x` command can run `read -e` while the outer prompt's hook is installed.
+            rl_redisplay_function = STATE
+                .with(|cell| cell.try_borrow().ok().and_then(|st| st.orig_redisplay))
+                .or(Some(rl_redisplay));
+        } else if enabled {
             rl_redisplay_function = Some(custom_redisplay);
             STATE.with(|cell| {
                 if let Ok(mut st) = cell.try_borrow_mut()
